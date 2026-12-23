@@ -112,7 +112,9 @@ double box::distance(box &t, bool geography){
 
 	if(geography){
 		dy = dy/degree_per_kilometer_latitude;
-		dx = dx/degree_per_kilometer_longitude(low[1]);
+		// Lower bound for both directions of the point-to-edge refinement.
+		double latitude = max(-min(low[1], t.low[1]), max(high[1], t.high[1]));
+		dx = dx/degree_per_kilometer_longitude(latitude);
 	}
 	return sqrt(dx * dx + dy * dy);
 }
@@ -202,8 +204,8 @@ box box::expand(double expand_buffer, bool geography){
 	double shiftx = expand_buffer;
 	double shifty = expand_buffer;
 	if(geography){
-		shiftx *= degree_per_kilometer_longitude(b.low[1]);
 		shifty *= degree_per_kilometer_latitude;
+		shiftx *= degree_per_kilometer_longitude(max(-b.low[1], b.high[1]) + shifty);
 	}
 
 	b.low[0] -= shiftx;
@@ -218,12 +220,10 @@ Point box::centroid(){
 }
 
 void box:: align(double step_x, double step_y){
-	const double EPS = 1e-9;
-	
-	low[0]  = std::floor(low[0] / step_x + EPS) * step_x;
-	low[1]  = std::floor(low[1] / step_y + EPS) * step_y;
-	high[0] = std::ceil(high[0] / step_x - EPS) * step_x;
-	high[1] = std::ceil(high[1] / step_y - EPS) * step_y;
+	low[0]  = std::floor(low[0] / step_x) * step_x;
+	low[1]  = std::floor(low[1] / step_y) * step_y;
+	high[0] = std::ceil(high[0] / step_x) * step_x;
+	high[1] = std::ceil(high[1] / step_y) * step_y;
 }
 
 void box::to_array(Point *p){

@@ -3,10 +3,6 @@
 
 RTree<Farm *, double, 2, double> rtree;
 
-namespace {
-constexpr size_t DEFAULT_GPU_BATCH_SIZE = 1000000;
-}
-
 bool MySearchCallback(Farm *source, void *arg)
 {
 	query_context *ctx = static_cast<query_context *>(arg);
@@ -17,10 +13,7 @@ bool MySearchCallback(Farm *source, void *arg)
 	if (self_join && source->id == target->id)
 		return true;
 
-	uint32_t target_id = target->id;
-	if (!self_join)
-		target_id += static_cast<uint32_t>(gctx->source_objects.size());
-	ctx->object_pairs.emplace_back(source->id, target_id);
+	ctx->object_pairs.emplace_back(source->id, target->id);
 	return true;
 }
 
@@ -69,8 +62,7 @@ int main(int argc, char** argv) {
 
 	log("total %zu pairs found", global_ctx.num_pairs);
 	if(global_ctx.num_pairs == 0){
-		global_ctx.print_stats();
-		logt("query finished", start);
+		global_ctx.finish_query(start);
 		return 0;
 	}
 
@@ -83,18 +75,11 @@ int main(int argc, char** argv) {
 	logt("preprocessing for gpu finished", start);
 	
 	start = get_cur_time();
-	if(global_ctx.batch_size == 0){
-		global_ctx.batch_size = std::min(global_ctx.num_pairs, DEFAULT_GPU_BATCH_SIZE);
-	}
+	global_ctx.index = 0;
+	global_ctx.index_end = global_ctx.num_pairs;
+	cuda_within_polygon(&global_ctx);
 
-	for(size_t i = 0; i < global_ctx.num_pairs; i += global_ctx.batch_size){
-		global_ctx.index = i;
-		global_ctx.index_end = std::min(i + global_ctx.batch_size, global_ctx.num_pairs);
-		cuda_within_polygon(&global_ctx);
-	}
-
-	global_ctx.print_stats();
-	logt("query finished", start);
+	global_ctx.finish_query(start);
 
 	return 0;
 }

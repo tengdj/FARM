@@ -7,9 +7,11 @@
 #include "../include/farm.h"
 
 #include <thrust/device_vector.h>
+#ifdef FARM_PROFILE_TOOLS
+#include <nvtx3/nvToolsExt.h>
+#endif
 
 using coord_t = float;
-constexpr size_t CUDA_SCRATCH_BUFFER_BYTES = 4UL * 1024 * 1024 * 1024;
 
 #define CUDA_SAFE_CALL(call) 										  	  \
 	do {																  \
@@ -21,14 +23,6 @@ constexpr size_t CUDA_SCRATCH_BUFFER_BYTES = 4UL * 1024 * 1024 * 1024;
 		}																  \
 	} while (0);
 
-#define CUDA_SWAP_BUFFER()                                                                                              \
-    do {																                                                \
-        std::swap(gctx->d_BufferInput, gctx->d_BufferOutput);                                                           \
-        std::swap(gctx->d_bufferinput_size, gctx->d_bufferoutput_size);                                                 \
-        CUDA_SAFE_CALL(cudaMemcpy(&h_bufferinput_size, gctx->d_bufferinput_size, sizeof(uint), cudaMemcpyDeviceToHost));\
-        CUDA_SAFE_CALL(cudaMemset(gctx->d_bufferoutput_size, 0, sizeof(uint)));                                         \
-    } while(0);     
-        
 template <typename T>
 void alloc_host_pinned(T** ptr, size_t count, const char* label) {
     if (count == 0) {
@@ -52,39 +46,65 @@ void alloc_device(T** ptr, size_t count, const char* label) {
 }
 
 template <typename T>
-void free_pinned(T* ptr) {
-    if (ptr) CUDA_CHECK(cudaFreeHost(ptr));
+void free_pinned(T*& ptr) {
+    if (ptr) CUDA_SAFE_CALL(cudaFreeHost(ptr));
+    ptr = nullptr;
 }
 
-class CudaTimer {
+using GpuPair = std::pair<uint32_t, uint32_t>;
+using GpuBatch = void (*)(query_context *, GpuPair *, size_t, size_t);
+void run_gpu_batches(query_context *ctx, GpuBatch run);
+
+struct ScratchOverflow {
+    const char *stage;
+};
+
+// Per-attempt allocations must be released before retrying a smaller batch.
+class BatchMemory {
+    std::vector<void *> allocations;
 public:
-    CudaTimer() {
-        cudaEventCreate(&start);
-        cudaEventCreate(&stop);
+    BatchMemory() = default;
+    BatchMemory(const BatchMemory &) = delete;
+    BatchMemory &operator=(const BatchMemory &) = delete;
+    ~BatchMemory() {
+        for(void *ptr : allocations){
+            if(ptr) CUDA_SAFE_CALL(cudaFree(ptr));
+        }
     }
 
-    ~CudaTimer() {
-        cudaEventDestroy(start);
-        cudaEventDestroy(stop);
+    template<typename T>
+    T *allocate(size_t count) {
+        allocations.push_back(nullptr);
+        cudaError_t status = cudaMalloc(&allocations.back(), count * sizeof(T));
+        if(status == cudaErrorMemoryAllocation){
+            allocations.pop_back();
+            cudaGetLastError();
+            throw std::bad_alloc();
+        }
+        CUDA_SAFE_CALL(status);
+        return static_cast<T *>(allocations.back());
     }
+};
 
-    void startTimer() {
-        cudaEventRecord(start, 0);
+// Annotate host launch ranges. Nsight correlates them with GPU work without
+// inserting stream synchronizations between phases.
+class NvtxRange {
+public:
+    NvtxRange(const NvtxRange&) = delete;
+    NvtxRange& operator=(const NvtxRange&) = delete;
+
+#ifdef FARM_PROFILE_TOOLS
+    explicit NvtxRange(const char *name) { nvtxRangePushA(name); }
+    ~NvtxRange() { nvtxRangePop(); }
+
+    void next(const char *name) {
+        nvtxRangePop();
+        nvtxRangePushA(name);
     }
-
-    void stopTimer() {
-        cudaEventRecord(stop, 0);
-        cudaEventSynchronize(stop);
-    }
-
-    float getElapsedTime() {
-        float milliseconds = 0;
-        cudaEventElapsedTime(&milliseconds, start, stop);
-        return milliseconds;
-    }
-
-private:
-    cudaEvent_t start, stop;
+#else
+    explicit NvtxRange(const char *) {}
+    void next(const char *) {}
+#endif
 };
 
 inline void check_execution(){
@@ -97,7 +117,8 @@ inline void check_execution(){
 inline void check_execution(string name){
 	cudaError_t err = cudaGetLastError();
 	if (err != cudaSuccess){
-		printf("%s launch failed: %s\n", name.c_str(), cudaGetErrorString(err));
+		fprintf(stderr, "%s launch failed: %s\n", name.c_str(), cudaGetErrorString(err));
+		exit(EXIT_FAILURE);
 	}
 }
 

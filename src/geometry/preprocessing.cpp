@@ -11,11 +11,12 @@ void *rasterization_unit(void *args){
 
 	while(ctx->next_batch(10)){
 		for(int i=ctx->index;i<ctx->index_end;i++){
-				objs[i]->set_bitwidth(gctx->bitwidth);
+			objs[i]->set_bitwidth(gctx->bitwidth);
 			objs[i]->init_raster(objs[i]->get_boundary()->num_vertices / gctx->vpr);
+			// The area bounds require aligned grids even for a single level.
+			objs[i]->grid_align();
 			objs[i]->use_hierarchy = gctx->use_hierarchy;
 			if(gctx->use_hierarchy) {
-				objs[i]->grid_align();
 				objs[i]->layering(gctx->NLow);
 			}else{
 				objs[i]->set_status_size();
@@ -41,6 +42,7 @@ void process_rasterization(query_context *gctx){
 
 	gctx->index = 0;
 	gctx->target_num = former;
+	gctx->query_count = 0;
 }
 
 void preprocess(query_context *gctx){
@@ -62,22 +64,13 @@ void preprocess(query_context *gctx){
 	};
 
 	if(gctx->num_pairs > 0){
-		size_t source_count = gctx->source_objects.size();
 		for(size_t i = 0; i < gctx->num_pairs; i++){
 			auto p = gctx->object_pairs[i];
 			add_source(p.first);
 			if(gctx->target_path.empty()){
 				add_source(p.second);
 			}else{
-#ifdef USE_GPU
-				if(p.second >= source_count && p.second - source_count < gctx->target_objects.size()){
-					add_target(p.second - source_count);
-				}else{
-					add_target(p.second);
-				}
-#else
 				add_target(p.second);
-#endif
 			}
 		}
 	}
@@ -88,16 +81,12 @@ void preprocess(query_context *gctx){
 	}
 	gctx->target = (void *)&gctx->referred_objects;
 
-	if(gctx->use_hierarchy){
-		UniversalGrid::getInstance().configure(gctx->max_layers);
+	// Both distance backends traverse layer 0 even for flat grids.
+	if(gctx->is_within_query() && !gctx->use_hierarchy){
+		gctx->use_hierarchy = true;
+		gctx->NLow = INT_MAX;
 	}
-	
+	UniversalGrid::getInstance().configure(gctx->max_layers);
 	process_rasterization(gctx);
-
-#ifdef USE_GPU
-	cuda_create_buffer(gctx);		
-#endif
-
 	gctx->target = NULL;
-
 }

@@ -49,7 +49,7 @@ public:
 	int NLow = 1;
 	int unroll_size = 16;
 
-	QueryType query_type;
+	QueryType query_type = QueryType::intersect;
 	int within_distance = 10;
 
 	string source_path;
@@ -126,6 +126,9 @@ public:
 	uint *d_bufferinput_size = nullptr;
 	char* d_BufferOutput = nullptr;
 	uint *d_bufferoutput_size = nullptr;
+	size_t scratch_bytes = 0; // Capacity of each ping-pong buffer
+	size_t scratch_limit = 0;
+	size_t gpu_pair_capacity = 0;
 
 	uint *d_result = nullptr;
 
@@ -158,7 +161,7 @@ public:
 	void merge_global();
 	void merge_object_pairs();
 
-	void print_stats();
+	void finish_query(timeval start);
 
 	// utility functions for query types
 	bool is_within_query()

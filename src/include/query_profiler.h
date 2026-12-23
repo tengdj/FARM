@@ -11,6 +11,8 @@
 #define FARM_PROFILE_QUERY 0
 #endif
 
+static_assert(FARM_PROFILE_QUERY >= 0 && FARM_PROFILE_QUERY <= 2, "Invalid profiling level");
+
 enum class ProfileStage {
 	WithinTotal,
 	WithinRaster,
@@ -22,8 +24,8 @@ enum class ProfileStage {
 	WithinRefineCandidateBuild,
 	WithinRefineCandidateSort,
 	WithinRefineSuffix,
-	WithinRefinePrepare,
 	WithinRefineExact,
+	WithinContainCheck,
 	IntersectTotal,
 	IntersectRaster,
 	IntersectRefine,
@@ -35,6 +37,7 @@ enum class ProfileStage {
 	IntersectionRaster,
 	IntersectionRefine,
 	IntersectionCollectEdges,
+	IntersectionFindCrossings,
 	IntersectionSortSource,
 	IntersectionClassifySource,
 	IntersectionAreaSource,
@@ -71,91 +74,39 @@ enum class ProfileCount {
 
 class QueryProfiler {
 public:
+	using Clock = std::chrono::steady_clock;
+
 	class ScopedTimer {
 	public:
-#if FARM_PROFILE_QUERY
-		ScopedTimer(QueryProfiler *profiler, ProfileStage stage)
-			: profiler(profiler), stage(stage), start(Clock::now()), active(true)
-		{
-		}
-
 		ScopedTimer(const ScopedTimer&) = delete;
 		ScopedTimer& operator=(const ScopedTimer&) = delete;
 
-		ScopedTimer(ScopedTimer &&other)
-			: profiler(other.profiler), stage(other.stage), start(other.start), active(other.active)
-		{
-			other.active = false;
-		}
+#if FARM_PROFILE_QUERY == 2
+		ScopedTimer(QueryProfiler &profiler, ProfileStage stage)
+			: profiler(profiler), stage(stage), start(Clock::now()) {}
 
 		~ScopedTimer()
 		{
-			stop();
-		}
-
-		void stop()
-		{
-			if(active){
-				profiler->add_time(stage, elapsed_ms(start, Clock::now()));
-				active = false;
-			}
+			profiler.add_time(stage, Clock::now() - start);
 		}
 
 	private:
-		using Clock = std::chrono::high_resolution_clock;
-
-		static double elapsed_ms(Clock::time_point start, Clock::time_point end)
-		{
-			return std::chrono::duration<double, std::milli>(end - start).count();
-		}
-
-		QueryProfiler *profiler;
+		QueryProfiler &profiler;
 		ProfileStage stage;
 		Clock::time_point start;
-		bool active;
 #else
-		ScopedTimer(QueryProfiler *, ProfileStage) {}
-		ScopedTimer(const ScopedTimer&) = delete;
-		ScopedTimer& operator=(const ScopedTimer&) = delete;
-		ScopedTimer(ScopedTimer&&) {}
-		void stop() {}
+		ScopedTimer(QueryProfiler &, ProfileStage) {}
 #endif
 	};
 
-	QueryProfiler()
+	[[nodiscard]] ScopedTimer scoped(ProfileStage stage)
 	{
-		reset();
-	}
-
-	void reset()
-	{
-		stage_time.fill(0.0);
-		counts.fill(0);
-	}
-
-	void merge(const QueryProfiler &other)
-	{
-		for(size_t i = 0; i < stage_time.size(); i ++){
-			stage_time[i] += other.stage_time[i];
-		}
-		for(size_t i = 0; i < counts.size(); i ++){
-			counts[i] += other.counts[i];
-		}
-	}
-
-	void add_time(ProfileStage stage, double ms)
-	{
-#if FARM_PROFILE_QUERY
-		stage_time[(size_t)stage] += ms;
-#else
-		(void)stage;
-		(void)ms;
-#endif
+		return ScopedTimer(*this, stage);
 	}
 
 	void add_count(ProfileCount counter, size_t value)
 	{
-#if FARM_PROFILE_QUERY
+#if FARM_PROFILE_QUERY == 2
 		counts[(size_t)counter] += value;
 #else
 		(void)counter;
@@ -163,35 +114,44 @@ public:
 #endif
 	}
 
-	ScopedTimer scoped(ProfileStage stage)
+#if FARM_PROFILE_QUERY
+	void merge(const QueryProfiler &other)
 	{
-		return ScopedTimer(this, stage);
+		for(size_t i = 0; i < stage_time.size(); i ++){
+			stage_time[i] += other.stage_time[i];
+		}
+#if FARM_PROFILE_QUERY == 2
+		for(size_t i = 0; i < counts.size(); i ++){
+			counts[i] += other.counts[i];
+		}
+#endif
+	}
+
+	void add_time(ProfileStage stage, Clock::duration elapsed)
+	{
+		stage_time[(size_t)stage] += elapsed;
 	}
 
 	double time(ProfileStage stage) const
 	{
-		return stage_time[(size_t)stage];
-	}
-
-	size_t count(ProfileCount counter) const
-	{
-		return counts[(size_t)counter];
+		return std::chrono::duration<double, std::milli>(stage_time[(size_t)stage]).count();
 	}
 
 	void print() const
 	{
-#if FARM_PROFILE_QUERY
 		print_within();
 		print_intersect();
 		print_intersection();
-#endif
 	}
 
 private:
-	std::array<double, (size_t)ProfileStage::Count> stage_time;
-	std::array<size_t, (size_t)ProfileCount::Count> counts;
+	std::array<Clock::duration, (size_t)ProfileStage::Count> stage_time{};
+#if FARM_PROFILE_QUERY == 2
+	std::array<size_t, (size_t)ProfileCount::Count> counts{};
 
-#if FARM_PROFILE_QUERY
+	size_t count(ProfileCount counter) const { return counts[(size_t)counter]; }
+#endif
+
 	static void print_time(const char *name, double value)
 	{
 		log("%s:\t%.7f", name, value);
@@ -205,9 +165,13 @@ private:
 		double raster = time(ProfileStage::WithinRaster);
 		double refine = time(ProfileStage::WithinRefine);
 
+		log("profile-time-basis:\tworker-sum (includes sub-stages)");
 		print_time("within-time-ms", total);
 		print_time("within-raster-time-ms", raster);
 		print_time("within-refine-time-ms", refine);
+		log("within-raster-ratio:\t%.7f", raster / total);
+		log("within-refine-ratio:\t%.7f", refine / total);
+#if FARM_PROFILE_QUERY == 2
 		print_time("within-raster-init-time-ms", time(ProfileStage::WithinRasterInit));
 		print_time("within-raster-layer-setup-time-ms", time(ProfileStage::WithinRasterLayerSetup));
 		print_time("within-raster-buffer-time-ms", time(ProfileStage::WithinRasterBuffer));
@@ -215,11 +179,8 @@ private:
 		print_time("within-refine-candidate-build-time-ms", time(ProfileStage::WithinRefineCandidateBuild));
 		print_time("within-refine-candidate-sort-time-ms", time(ProfileStage::WithinRefineCandidateSort));
 		print_time("within-refine-suffix-time-ms", time(ProfileStage::WithinRefineSuffix));
-		print_time("within-refine-prepare-time-ms", time(ProfileStage::WithinRefinePrepare));
+		print_time("within-contain-check-time-ms", time(ProfileStage::WithinContainCheck));
 		print_time("within-refine-exact-time-ms", time(ProfileStage::WithinRefineExact));
-
-		log("within-raster-ratio:\t%.7f", raster / total);
-		log("within-refine-ratio:\t%.7f", refine / total);
 
 		size_t pixels = count(ProfileCount::WithinRefinePixels);
 		size_t edges = count(ProfileCount::WithinRefineEdges);
@@ -228,6 +189,7 @@ private:
 			log("within-refine-edges:\t%zu", edges);
 			log("within-refine-edges-per-pixel:\t%.7f", (double)edges / pixels);
 		}
+#endif
 	}
 
 	void print_intersect() const
@@ -238,15 +200,18 @@ private:
 		double raster = time(ProfileStage::IntersectRaster);
 		double refine = time(ProfileStage::IntersectRefine);
 
+		log("profile-time-basis:\tworker-sum (includes sub-stages)");
 		print_time("intersect-time-ms", total);
 		print_time("intersect-raster-time-ms", raster);
 		print_time("intersect-refine-time-ms", refine);
+		log("intersect-raster-ratio:\t%.7f", raster / total);
+		log("intersect-refine-ratio:\t%.7f", refine / total);
+#if FARM_PROFILE_QUERY == 2
 		print_time("intersect-candidate-build-time-ms", time(ProfileStage::IntersectCandidateBuild));
 		print_time("intersect-candidate-sort-time-ms", time(ProfileStage::IntersectCandidateSort));
 		print_time("intersect-exact-edges-time-ms", time(ProfileStage::IntersectExactEdges));
 		print_time("intersect-contain-check-time-ms", time(ProfileStage::IntersectContainCheck));
-		log("intersect-raster-ratio:\t%.7f", raster / total);
-		log("intersect-refine-ratio:\t%.7f", refine / total);
+#endif
 	}
 
 	void print_intersection() const
@@ -257,18 +222,21 @@ private:
 		double raster = time(ProfileStage::IntersectionRaster);
 		double refine = time(ProfileStage::IntersectionRefine);
 
+		log("profile-time-basis:\tworker-sum (includes sub-stages)");
 		print_time("intersection-time-ms", total);
 		print_time("intersection-raster-time-ms", raster);
 		print_time("intersection-refine-time-ms", refine);
+		log("intersection-raster-ratio:\t%.7f", raster / total);
+		log("intersection-refine-ratio:\t%.7f", refine / total);
+#if FARM_PROFILE_QUERY == 2
 		print_time("intersection-collect-edges-time-ms", time(ProfileStage::IntersectionCollectEdges));
+		print_time("intersection-find-crossings-time-ms", time(ProfileStage::IntersectionFindCrossings));
 		print_time("intersection-sort-source-time-ms", time(ProfileStage::IntersectionSortSource));
 		print_time("intersection-classify-source-time-ms", time(ProfileStage::IntersectionClassifySource));
 		print_time("intersection-area-source-time-ms", time(ProfileStage::IntersectionAreaSource));
 		print_time("intersection-sort-target-time-ms", time(ProfileStage::IntersectionSortTarget));
 		print_time("intersection-classify-target-time-ms", time(ProfileStage::IntersectionClassifyTarget));
 		print_time("intersection-area-target-time-ms", time(ProfileStage::IntersectionAreaTarget));
-		log("intersection-raster-ratio:\t%.7f", raster / total);
-		log("intersection-refine-ratio:\t%.7f", refine / total);
 		log("intersection-edge-seq-pairs:\t%zu", count(ProfileCount::IntersectionEdgeSequencePairs));
 		log("intersection-raw-intersections:\t%zu", count(ProfileCount::IntersectionRawIntersections));
 		log("intersection-unique-intersections:\t%zu", count(ProfileCount::IntersectionUniqueIntersections));
@@ -288,69 +256,48 @@ private:
 		log("intersection-classify-target-shared-boundary-direct:\t%zu", count(ProfileCount::IntersectionClassifyTargetSharedBoundaryDirect));
 		log("intersection-classify-target-shared-boundary-scan:\t%zu", count(ProfileCount::IntersectionClassifyTargetSharedBoundaryScan));
 		log("intersection-classify-target-border-refine:\t%zu", count(ProfileCount::IntersectionClassifyTargetBorderRefine));
+#endif
 	}
+#else
+	void merge(const QueryProfiler &) {}
+	void print() const {}
 #endif
 };
 
 class QueryProfileCall {
 public:
+	QueryProfileCall(const QueryProfileCall&) = delete;
+	QueryProfileCall& operator=(const QueryProfileCall&) = delete;
+
 #if FARM_PROFILE_QUERY
-	QueryProfileCall(QueryProfiler &profiler, ProfileStage total_stage, ProfileStage first_phase)
-		: profiler(&profiler), total_stage(total_stage), current_phase(first_phase),
-		  total_start(Clock::now()), phase_start(total_start), finished(false)
-	{
-	}
+	QueryProfileCall(QueryProfiler &profiler, ProfileStage total, ProfileStage first)
+		: profiler(profiler), total(total), phase(first), start(Clock::now()), phase_start(start) {}
 
-	void finish_phase(ProfileStage phase)
+	void finish_phase(ProfileStage next)
 	{
-		if(finished) return;
 		auto now = Clock::now();
-		profiler->add_time(current_phase, elapsed_ms(phase_start, now));
-		current_phase = phase;
+		profiler.add_time(phase, now - phase_start);
+		phase = next;
 		phase_start = now;
-	}
-
-	template<typename T>
-	T finish(T result)
-	{
-		finish();
-		return result;
-	}
-
-	void finish()
-	{
-		if(finished) return;
-		auto now = Clock::now();
-		profiler->add_time(current_phase, elapsed_ms(phase_start, now));
-		profiler->add_time(total_stage, elapsed_ms(total_start, now));
-		finished = true;
 	}
 
 	~QueryProfileCall()
 	{
-		finish();
+		auto now = Clock::now();
+		profiler.add_time(phase, now - phase_start);
+		profiler.add_time(total, now - start);
 	}
 
 private:
-	using Clock = std::chrono::high_resolution_clock;
-
-	static double elapsed_ms(Clock::time_point start, Clock::time_point end)
-	{
-		return std::chrono::duration<double, std::milli>(end - start).count();
-	}
-
-	QueryProfiler *profiler;
-	ProfileStage total_stage;
-	ProfileStage current_phase;
-	Clock::time_point total_start;
+	using Clock = QueryProfiler::Clock;
+	QueryProfiler &profiler;
+	ProfileStage total;
+	ProfileStage phase;
+	Clock::time_point start;
 	Clock::time_point phase_start;
-	bool finished;
 #else
 	QueryProfileCall(QueryProfiler &, ProfileStage, ProfileStage) {}
 	void finish_phase(ProfileStage) {}
-	template<typename T>
-	T finish(T result) { return result; }
-	void finish() {}
 #endif
 };
 

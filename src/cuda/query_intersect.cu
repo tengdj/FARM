@@ -79,6 +79,7 @@ __device__ __forceinline__ bool gpu_filter_intersect_status_pair(
     uint* pp_size,
     PixPair* __restrict__ mixed_pixpairs,
     uint* mixed_pp_size,
+    uint capacity,
     bool* __restrict__ res)
 {
     if (source_status == OUT || target_status == OUT) return false;
@@ -100,12 +101,14 @@ __device__ __forceinline__ bool gpu_filter_intersect_status_pair(
 
     if (source_status == BORDER && target_status == IN) {
         uint idx = atomicAdd(mixed_pp_size, 1U);
+        if(idx >= capacity) return true;
         mixed_pixpairs[idx] = {pa, pb, pair_id};
         return false;
     }
 
     if (source_status == BORDER && target_status == BORDER) {
         uint idx = atomicAdd(pp_size, 1U);
+        if(idx >= capacity) return true;
         pixpairs[idx] = {pa, pb, pair_id};
     }
 
@@ -123,7 +126,7 @@ __global__ void kernel_filter_intersect(
     uint8_t bitwidth,
     bool* __restrict__ res,
     PixPair* __restrict__ mixed_pixpairs,
-    uint* mixed_pp_size)
+    uint* mixed_pp_size, uint capacity)
 {
     const int x = blockIdx.x * blockDim.x + threadIdx.x;
     if (x >= size) return;
@@ -188,7 +191,7 @@ __global__ void kernel_filter_intersect(
 	                        PartitionStatus target_status = gpu_show_status(
 								status, status_start_b, pb, bitwidth);
                         bool b_contains_a = ratio_x == 1 && ratio_y == 1;
-                        if (gpu_filter_intersect_status_pair(source_status, target_status, b_contains_a, pa, pb, x, pixpairs, pp_size, mixed_pixpairs, mixed_pp_size, res)) {
+                        if (gpu_filter_intersect_status_pair(source_status, target_status, b_contains_a, pa, pb, x, pixpairs, pp_size, mixed_pixpairs, mixed_pp_size, capacity, res)) {
                             return;
                         }
                     }
@@ -238,7 +241,7 @@ __global__ void kernel_filter_intersect(
                     const box box_b = gpu_get_pixel_box(ti, tj, info_b.mbr.low[0], info_b.mbr.low[1], info_b.step_x, info_b.step_y);
                     const bool b_contains_a = gpu_box_contains_box(box_b, box_a);
 
-                    if (gpu_filter_intersect_status_pair(source_status, target_status, b_contains_a, pa, pb, x, pixpairs, pp_size, mixed_pixpairs, mixed_pp_size, res)) {
+                    if (gpu_filter_intersect_status_pair(source_status, target_status, b_contains_a, pa, pb, x, pixpairs, pp_size, mixed_pixpairs, mixed_pp_size, capacity, res)) {
                         return;
                     }
                 }
@@ -365,7 +368,7 @@ struct PairComparator {
     }
 };
 
-void OrganizePixelPairs(
+void OrganizePixelPairs(BatchMemory &memory,
     PixelPairWithProb* d_input_buffer,
     int num_pairs,
     PixelPairWithProb** d_out_sorted,
@@ -378,8 +381,8 @@ void OrganizePixelPairs(
     thrust::device_ptr<PixelPairWithProb> dev_ptr(d_input_buffer);
     thrust::sort(thrust::device, dev_ptr, dev_ptr + num_pairs, PairComparator());
 
-    cudaMalloc((void**)d_out_sorted, num_pairs * sizeof(PixelPairWithProb));
-    cudaMemcpy(*d_out_sorted, d_input_buffer, num_pairs * sizeof(PixelPairWithProb), cudaMemcpyDeviceToDevice);
+    *d_out_sorted = memory.allocate<PixelPairWithProb>(num_pairs);
+    CUDA_SAFE_CALL(cudaMemcpy(*d_out_sorted, d_input_buffer, num_pairs * sizeof(PixelPairWithProb), cudaMemcpyDeviceToDevice));
 
     thrust::device_vector<int> temp_keys(num_pairs);
     thrust::transform(thrust::device, 
@@ -401,7 +404,7 @@ void OrganizePixelPairs(
     int num_groups = new_end.second - temp_counts.begin();
     *out_num_groups = num_groups;
 
-    cudaMalloc((void**)d_out_offsets, (num_groups + 1) * sizeof(int));
+    *d_out_offsets = memory.allocate<int>(num_groups + 1);
     
     thrust::device_ptr<int> dev_offsets(*d_out_offsets);
     thrust::exclusive_scan(
@@ -411,11 +414,11 @@ void OrganizePixelPairs(
         dev_offsets
     );
 
-    cudaMemcpy(*d_out_offsets + num_groups, &num_pairs, sizeof(int), cudaMemcpyHostToDevice);
+    CUDA_SAFE_CALL(cudaMemcpy(*d_out_offsets + num_groups, &num_pairs, sizeof(int), cudaMemcpyHostToDevice));
     
     if (d_cur_ptr != nullptr) {
-        cudaMalloc((void **)d_cur_ptr, (num_groups + 1) * sizeof(int));
-        cudaMemcpy(*d_cur_ptr, *d_out_offsets, (num_groups + 1) * sizeof(int), cudaMemcpyDeviceToDevice);
+        *d_cur_ptr = memory.allocate<int>(num_groups + 1);
+        CUDA_SAFE_CALL(cudaMemcpy(*d_cur_ptr, *d_out_offsets, (num_groups + 1) * sizeof(int), cudaMemcpyDeviceToDevice));
     }
     
 }
@@ -490,19 +493,6 @@ __device__ __forceinline__ bool gpu_segment_sequences_intersect(
     return false;
 }
 
-__device__ bool gpu_contain_point(
-    uint32_t poly_idx,
-    Point p,
-    const FarmOffset* __restrict__ farm_offset,
-    const RasterInfo* __restrict__ info,
-    const uint8_t* __restrict__ status,
-    const uint32_t* __restrict__ es_offset,
-    const EdgeSeq* __restrict__ edge_sequences,
-    const Point* __restrict__ vertices,
-    const uint32_t* __restrict__ gridline_offset,
-    const double* __restrict__ gridline_nodes,
-	    uint8_t bitwidth);
-
 __global__ void kernel_mixed_border_in_intersect(
     const PixPair* __restrict__ pixpairs,
     const pair<uint32_t, uint32_t>* __restrict__ pairs,
@@ -570,7 +560,7 @@ __global__ void kernel_unroll_intersect(
     PixPair *pixpairs, pair<uint32_t, uint32_t> *pairs,
     FarmOffset *farm_offset, RasterInfo *info,
     uint32_t *es_offset, EdgeSeq *edge_sequences, uint *size,
-    Task *tasks, uint *task_size, uint unroll_size)
+    Task *tasks, TaskCount *task_size, uint unroll_size, uint task_capacity)
 {
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= *size) return;
@@ -611,8 +601,8 @@ __global__ void kernel_unroll_intersect(
                 (edge_sequences + edge_sequences_start_b)[(es_offset + offset_start_b)[pb] + j];
             if (r2.length == 0) continue;
             uint target_chunks = (r2.length - 1) / unroll_size + 1;
-            uint task_count = source_chunks * target_chunks;
-            uint task_base = atomicAdd(task_size, task_count);
+            uint task_base = reserve_tasks(task_size, task_capacity, source_chunks, target_chunks);
+            if(task_base == task_capacity) return;
 
             uint source_chunk = 0;
             for (uint s = 0; s < r.length; s += unroll_size, source_chunk++)
@@ -635,10 +625,10 @@ __global__ void kernel_unroll_intersect(
     }
 }
 
-__global__ void kernel_refinement_intersect(Task *tasks, Point *d_vertices, uint *size, bool *res)
+__global__ void kernel_refinement_intersect(Task *tasks, Point *d_vertices, uint size, bool *res)
 {
 	const int x = blockIdx.x * blockDim.x + threadIdx.x;
-	if (x >= *size) return;
+	if (x >= size) return;
 	
 	uint s1 = tasks[x].s_start;
 	uint s2 = tasks[x].t_start;
@@ -651,76 +641,6 @@ __global__ void kernel_refinement_intersect(Task *tasks, Point *d_vertices, uint
     }
 
     return;
-}
-
-__device__ __forceinline__ bool gpu_box_contains_point(const box& bx, const Point& p)
-{
-    return p.x >= bx.low[0] && p.x <= bx.high[0] &&
-           p.y >= bx.low[1] && p.y <= bx.high[1];
-}
-
-__device__ bool gpu_contain_point(
-    uint32_t poly_idx,
-    Point p,
-    const FarmOffset* __restrict__ farm_offset,
-    const RasterInfo* __restrict__ info,
-    const uint8_t* __restrict__ status,
-    const uint32_t* __restrict__ es_offset,
-    const EdgeSeq* __restrict__ edge_sequences,
-    const Point* __restrict__ vertices,
-    const uint32_t* __restrict__ gridline_offset,
-    const double* __restrict__ gridline_nodes,
-	    uint8_t bitwidth)
-{
-    const RasterInfo raster = info[poly_idx];
-    if (!gpu_box_contains_point(raster.mbr, p)) {
-        return false;
-    }
-
-    const FarmOffset offset = farm_offset[poly_idx];
-    const int xoff = gpu_get_offset_x(raster.mbr.low[0], p.x, raster.step_x, raster.dimx);
-    const int yoff = gpu_get_offset_y(raster.mbr.low[1], p.y, raster.step_y, raster.dimy);
-    const int pix_id = gpu_get_id(xoff, yoff, raster.dimx);
-
-	    const PartitionStatus st = gpu_show_status(
-			status, offset.status_start, pix_id, bitwidth);
-    if (st == IN) {
-        return true;
-    }
-    if (st == OUT) {
-        return false;
-    }
-
-    bool ret = false;
-    const box pix_box = gpu_get_pixel_box(
-        xoff, yoff,
-        raster.mbr.low[0], raster.mbr.low[1],
-        raster.step_x, raster.step_y
-    );
-
-    const uint32_t sequence_start = (es_offset + offset.offset_start)[pix_id];
-    const uint32_t sequence_end = (es_offset + offset.offset_start)[pix_id + 1];
-    for (uint32_t i = sequence_start; i < sequence_end; i++) {
-        const EdgeSeq edges = (edge_sequences + offset.edge_sequences_start)[i];
-        for (uint32_t k = 0; k < edges.length; k++) {
-            const Point v1 = (vertices + offset.vertices_start)[edges.start + k];
-            const Point v2 = (vertices + offset.vertices_start)[edges.start + k + 1];
-
-            if ((v1.y >= p.y) != (v2.y >= p.y)) {
-                const double int_x = (v2.x - v1.x) * (p.y - v1.y) / (v2.y - v1.y) + v1.x;
-                if (p.x <= int_x && int_x <= pix_box.high[0]) {
-                    ret = !ret;
-                }
-            }
-        }
-    }
-
-    const uint32_t gridline_start = offset.gridline_offset_start;
-    const uint32_t node_start = (gridline_offset + gridline_start)[xoff + 1];
-    const uint32_t node_end = (gridline_offset + gridline_start)[xoff + 2];
-    const int nc = binary_search_count((gridline_nodes + offset.gridline_nodes_start), node_start, node_end, p.y);
-
-    return ret ^ (nc & 1);
 }
 
 __global__ void kernel_containment_intersect(
@@ -766,24 +686,31 @@ __global__ void statistic_result(bool *res, uint size, uint *result){
     if (x < size && res[x] == true) atomicAdd(result, 1);
 }
 
-void cuda_intersect(query_context *gctx)
+static void intersect_batch(query_context *gctx, GpuPair *pairs, size_t, size_t batch_size)
 {
-	size_t batch_size = gctx->index_end - gctx->index;
+	NvtxRange batch("FARM.intersect");
+	NvtxRange stage("intersect.setup");
+	BatchMemory memory;
+	// Scoring emits at most one record per filtered pixel pair. The following
+	// merge emits at most one (smaller) PixPair per score.
+	const uint capacity = gctx->scratch_bytes /
+		(gctx->use_approximation ? sizeof(PixPair) : sizeof(PixelPairWithProb));
+	const uint task_capacity = gctx->scratch_bytes / sizeof(Task);
 	uint h_bufferinput_size, h_bufferoutput_size;
 	CUDA_SAFE_CALL(cudaMemset(gctx->d_bufferinput_size, 0, sizeof(uint)));
 	CUDA_SAFE_CALL(cudaMemset(gctx->d_bufferoutput_size, 0, sizeof(uint)));
 	CUDA_SAFE_CALL(cudaMemset(gctx->d_result, 0, sizeof(uint)));
 
-    bool *d_res = nullptr;
-    CUDA_SAFE_CALL(cudaMalloc((void **)&d_res, batch_size * sizeof(bool)));
+    auto *d_res = memory.allocate<bool>(batch_size);
     CUDA_SAFE_CALL(cudaMemset(d_res, 0, batch_size * sizeof(bool)));
 
 	/*1. Raster Model Filtering*/
     const int block_size = BLOCK_SIZE;
     int grid_size = (batch_size + block_size - 1) / block_size;
 
+    stage.next("intersect.filter");
     kernel_filter_intersect<<<grid_size, block_size>>>(
-        gctx->d_candidate_pairs + gctx->index,
+        pairs,
         gctx->d_farm_offset,
         gctx->d_info,
         gctx->d_status,
@@ -793,17 +720,21 @@ void cuda_intersect(query_context *gctx)
 	        static_cast<uint8_t>(gctx->bitwidth),
         d_res,
         (PixPair *)gctx->d_BufferOutput,
-        gctx->d_bufferoutput_size);
+        gctx->d_bufferoutput_size, capacity);
     check_execution("kernel_filter_intersect");
 
     CUDA_SAFE_CALL(cudaMemcpy(&h_bufferinput_size, gctx->d_bufferinput_size, sizeof(uint), cudaMemcpyDeviceToHost));
     CUDA_SAFE_CALL(cudaMemcpy(&h_bufferoutput_size, gctx->d_bufferoutput_size, sizeof(uint), cudaMemcpyDeviceToHost));
 
+    if(h_bufferinput_size > capacity || h_bufferoutput_size > capacity){
+        throw ScratchOverflow{"intersect pixel pairs"};
+    }
+
 	if (h_bufferoutput_size > 0) {
         grid_size = (h_bufferoutput_size + block_size - 1) / block_size;
         kernel_mixed_border_in_intersect<<<grid_size, block_size>>>(
             (PixPair *)gctx->d_BufferOutput,
-            gctx->d_candidate_pairs + gctx->index,
+            pairs,
             gctx->d_farm_offset,
             gctx->d_info,
             gctx->d_status,
@@ -820,19 +751,18 @@ void cuda_intersect(query_context *gctx)
     CUDA_SAFE_CALL(cudaMemset(gctx->d_bufferoutput_size, 0, sizeof(uint)));
 
     const bool need_refine = !gctx->use_approximation;
+    stage.next(gctx->use_approximation ? "intersect.approximate" : "intersect.score");
     if(gctx->use_approximation){
         if(h_bufferinput_size > 0){
-            double *d_scores = nullptr;
-            uint *d_candidate_counts = nullptr;
-            CUDA_SAFE_CALL(cudaMalloc((void **)&d_scores, batch_size * sizeof(double)));
-            CUDA_SAFE_CALL(cudaMalloc((void **)&d_candidate_counts, batch_size * sizeof(uint)));
+            auto *d_scores = memory.allocate<double>(batch_size);
+            auto *d_candidate_counts = memory.allocate<uint>(batch_size);
             CUDA_SAFE_CALL(cudaMemset(d_scores, 0, batch_size * sizeof(double)));
             CUDA_SAFE_CALL(cudaMemset(d_candidate_counts, 0, batch_size * sizeof(uint)));
 
             grid_size = (h_bufferinput_size + block_size - 1) / block_size;
             kernel_accumulate_approximate_intersect<<<grid_size, block_size>>>(
                 (PixPair *)gctx->d_BufferInput,
-                gctx->d_candidate_pairs + gctx->index,
+                pairs,
                 gctx->d_farm_offset,
                 gctx->d_info,
                 gctx->d_status,
@@ -850,16 +780,13 @@ void cuda_intersect(query_context *gctx)
             kernel_finalize_approximate_intersect<<<grid_size, block_size>>>(
                 d_scores, d_candidate_counts, batch_size, d_res, required_score);
             check_execution("kernel_finalize_approximate_intersect");
-
-            CUDA_SAFE_CALL(cudaFree(d_scores));
-            CUDA_SAFE_CALL(cudaFree(d_candidate_counts));
         }
     }else{
         if(h_bufferinput_size > 0){
             grid_size = (h_bufferinput_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
             kernel_calculate_probability<<<grid_size, block_size>>>(
                 (PixPair *)gctx->d_BufferInput,
-                gctx->d_candidate_pairs + gctx->index,
+                pairs,
                 gctx->d_farm_offset,
                 gctx->d_info,
                 gctx->d_status,
@@ -871,71 +798,57 @@ void cuda_intersect(query_context *gctx)
             check_execution("kernel_calculate_probability");
         }
 
-        CUDA_SWAP_BUFFER();
-		if(h_bufferinput_size > 0){
+        CUDA_SAFE_CALL(cudaMemcpy(&h_bufferoutput_size, gctx->d_bufferoutput_size, sizeof(uint), cudaMemcpyDeviceToHost));
+        if(h_bufferoutput_size > 0){
             PixelPairWithProb* d_sorted_data = nullptr;
             int* d_offsets = nullptr;
             int* d_cur_ptr = nullptr;
             int num_groups = 0;
 
-            OrganizePixelPairs(
-                (PixelPairWithProb*)gctx->d_BufferInput,
-                h_bufferinput_size,
+            stage.next("intersect.sort");
+            OrganizePixelPairs(memory,
+                (PixelPairWithProb*)gctx->d_BufferOutput,
+                h_bufferoutput_size,
                 &d_sorted_data,
                 &d_offsets,
                 &d_cur_ptr,
                 &num_groups
             );
 
-			while(true){
-				grid_size = (num_groups + BLOCK_SIZE - 1) / BLOCK_SIZE;
-
-                kernel_merge_intersect<<<grid_size, block_size>>>(d_sorted_data, d_cur_ptr, d_offsets, num_groups, (PixPair*)gctx->d_BufferOutput, gctx->d_bufferoutput_size, d_res, gctx->merge_threshold);
+			stage.next("intersect.refine");
+            auto *d_tasks = memory.allocate<TaskCount>(1);
+            while(true){
+                grid_size = (num_groups + BLOCK_SIZE - 1) / BLOCK_SIZE;
+                CUDA_SAFE_CALL(cudaMemset(gctx->d_bufferinput_size, 0, sizeof(uint)));
+                kernel_merge_intersect<<<grid_size, block_size>>>(d_sorted_data, d_cur_ptr, d_offsets,
+                    num_groups, (PixPair*)gctx->d_BufferInput, gctx->d_bufferinput_size, d_res, gctx->merge_threshold);
                 check_execution("kernel_merge_intersect");
-
-                CUDA_SWAP_BUFFER();
+                CUDA_SAFE_CALL(cudaMemcpy(&h_bufferinput_size, gctx->d_bufferinput_size, sizeof(uint), cudaMemcpyDeviceToHost));
                 if(h_bufferinput_size == 0) break;
 
-				// 2. Unroll Refinement
-
+                CUDA_SAFE_CALL(cudaMemset(d_tasks, 0, sizeof(TaskCount)));
                 grid_size = (h_bufferinput_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
-
                 kernel_unroll_intersect<<<grid_size, block_size>>>(
-                    (PixPair *)gctx->d_BufferInput,
-                    gctx->d_candidate_pairs + gctx->index,
-                    gctx->d_farm_offset,
-                    gctx->d_info,
-                    gctx->d_offset,
-                    gctx->d_edge_sequences,
-                    gctx->d_bufferinput_size,
-                    (Task *)gctx->d_BufferOutput,
-                    gctx->d_bufferoutput_size,
-                    static_cast<uint>(gctx->unroll_size));
+                    (PixPair *)gctx->d_BufferInput, pairs, gctx->d_farm_offset, gctx->d_info,
+                    gctx->d_offset, gctx->d_edge_sequences, gctx->d_bufferinput_size,
+                    (Task *)gctx->d_BufferOutput, d_tasks, static_cast<uint>(gctx->unroll_size), task_capacity);
                 check_execution("kernel_unroll_intersect");
 
-                CUDA_SAFE_CALL(cudaMemcpy(&h_bufferoutput_size, gctx->d_bufferoutput_size, sizeof(uint), cudaMemcpyDeviceToHost));
-                /*3. Refinement step*/
-
-                if(h_bufferoutput_size > 0){
-                    grid_size = (h_bufferoutput_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
-
-                    kernel_refinement_intersect<<<grid_size, block_size>>>((Task *)gctx->d_BufferOutput, gctx->d_vertices, gctx->d_bufferoutput_size, d_res);
-                    check_execution("kernel_refinement_intersect");
-                }
-
-                CUDA_SWAP_BUFFER();
+                const uint count = read_task_count(d_tasks, task_capacity);
+                if(count == 0) continue;
+                grid_size = (count + BLOCK_SIZE - 1) / BLOCK_SIZE;
+                kernel_refinement_intersect<<<grid_size, block_size>>>(
+                    (Task *)gctx->d_BufferOutput, gctx->d_vertices, count, d_res);
+                check_execution("kernel_refinement_intersect");
             }
-
-            CUDA_SAFE_CALL(cudaFree(d_sorted_data));
-            CUDA_SAFE_CALL(cudaFree(d_offsets));
-            CUDA_SAFE_CALL(cudaFree(d_cur_ptr));
         }
     }
 
     if(need_refine){
+        stage.next("intersect.contain");
         grid_size = (batch_size + block_size - 1) / block_size;
         kernel_containment_intersect<<<grid_size, block_size>>>(
-            gctx->d_candidate_pairs + gctx->index,
+            pairs,
             gctx->d_farm_offset,
             gctx->d_info,
             gctx->d_status,
@@ -953,12 +866,18 @@ void cuda_intersect(query_context *gctx)
 
     grid_size = (batch_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
+    stage.next("intersect.result");
     statistic_result<<<grid_size, block_size>>>(d_res, batch_size, gctx->d_result);
     check_execution("statistic_result"); 
 
     uint h_result;
 	CUDA_SAFE_CALL(cudaMemcpy(&h_result, gctx->d_result, sizeof(uint), cudaMemcpyDeviceToHost));
 	gctx->found += h_result;
-    CUDA_SAFE_CALL(cudaFree(d_res));
     return;
+}
+
+
+void cuda_intersect(query_context *gctx)
+{
+    run_gpu_batches(gctx, intersect_batch);
 }

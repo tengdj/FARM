@@ -87,13 +87,9 @@ namespace
 
 	inline double degree_per_kilometer_longitude(double latitude)
 	{
-		double absla = abs(latitude);
-		// assert(absla <= 90);
-		if (absla == 90)
-		{
-			absla = 89.9;
-		}
-		return degree_per_kilometer_longitude_arr[(int)(absla * 10)];
+		// Aligned cells can extend past a pole even for valid geographic inputs.
+		const size_t last = std::size(degree_per_kilometer_longitude_arr) - 1;
+		return degree_per_kilometer_longitude_arr[static_cast<size_t>(min(abs(latitude) * 10, double(last)))];
 	}
 
 	inline int double_to_int(double val)
@@ -154,21 +150,19 @@ namespace
 
 	inline struct timeval get_cur_time()
 	{
-		struct timeval t1;
-		gettimeofday(&t1, NULL);
-		return t1;
+		// Wall-clock adjustments must not change elapsed query times.
+		struct timespec now;
+		clock_gettime(CLOCK_MONOTONIC, &now);
+		return {now.tv_sec, now.tv_nsec / 1000};
 	}
 	inline double get_time_elapsed(struct timeval &t1, bool update_start = false)
 	{
-		struct timeval t2;
-		double elapsedTime;
-		gettimeofday(&t2, NULL);
-		// compute and print the elapsed time in millisec
-		elapsedTime = (t2.tv_sec - t1.tv_sec) * 1000.0;	   // sec to ms
+		const timeval t2 = get_cur_time();
+		double elapsedTime = (t2.tv_sec - t1.tv_sec) * 1000.0; // sec to ms
 		elapsedTime += (t2.tv_usec - t1.tv_usec) / 1000.0; // us to ms
 		if (update_start)
 		{
-			t1 = get_cur_time();
+			t1 = t2;
 		}
 		return elapsedTime;
 	}

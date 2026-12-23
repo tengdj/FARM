@@ -1,11 +1,29 @@
 #include "query_context.h"
 #include "../include/farm.h"
+#ifdef USE_GPU
+#include <cuda_runtime_api.h>
+#endif
 
 query_context::query_context(){
 	num_threads = get_num_threads();
 	pthread_mutex_init(&lk, NULL);
 }
 query_context::~query_context(){
+#ifdef USE_GPU
+	if(d_farm_offset){
+		void *allocations[] = {
+			d_farm_offset, d_info, d_status, d_offset, d_edge_sequences, d_vertices,
+			d_gridline_offset, d_gridline_nodes, d_layer_info, d_layer_offset,
+			d_degree_degree_per_kilometer_latitude, d_degree_per_kilometer_longitude_arr,
+			d_BufferInput, d_BufferOutput, d_bufferinput_size, d_bufferoutput_size,
+			d_result, d_candidate_pairs
+		};
+		for(void *ptr : allocations){
+			if(ptr) cudaFree(ptr);
+		}
+		if(h_candidate_pairs) cudaFreeHost(h_candidate_pairs);
+	}
+#endif
 	// this is the host context
 	if(this->global_ctx == NULL){
 		delete[] areas;
@@ -148,9 +166,29 @@ bool query_context::next_batch(int batch_num){
 //bordercheck = [0.5593827592 0.6193568462 0.6527505046 0.6755005932 0.6934979642 0.7063738728 0.7181750425 0.7268449196 0.7354106478 0.7425720885]
 //edge = [33.1568436 52.6532413 70.7067904 88.4315092 106.2501207 124.6311698 143.7354825 161.9386059 181.0331808 198.2849336]
 
-void query_context::print_stats(){
+void query_context::finish_query(timeval start){
+	// Empty joins skip the query stage and still have the R-tree start time.
+	double query_ms = num_pairs ? get_time_elapsed(start) : 0.0;
+	log("query finished takes %.6f ms", query_ms);
+	timeval output_start = get_cur_time();
+	if(query_type == QueryType::intersection){
+		found = 0;
+		double total_area = 0;
+		for(size_t i = 0; i < num_pairs; ++i){
+			// Both backends accumulate twice the area (shoelace formula).
+			double area = areas[i] * 0.5;
+			if(area > 0){
+				++found;
+				total_area += area;
+				printf("%u\t%u\t%.17g\n", object_pairs[i].first, object_pairs[i].second, area);
+			}
+		}
+		log("total-area:\t%.17g", total_area);
+	}
 	log("count-found:\t%zu",found);
 	profiler.print();
+	fflush(stdout);
+	log("results reported in %.6f ms", get_time_elapsed(output_start));
 }
 
 
@@ -160,8 +198,9 @@ void get_parameters(int argc, char **argv, query_context &global_ctx){
 		("help", "produce help message")
 		("approximation,a", "use approximation")
 		("hierarchy,h", "partition with hierarchical grid")
+		("planar", "use Cartesian coordinates and input units for distance")
 
-		("source,s", po::value<string>(&global_ctx.source_path), "path to the source")
+		("source,s", po::value<string>(&global_ctx.source_path)->required(), "path to the source")
 		("target,t", po::value<string>(&global_ctx.target_path), "path to the target")
 		("threads,n", po::value<int>(&global_ctx.num_threads), "number of threads")
 		("vpr,v", po::value<int>(&global_ctx.vpr), "number of vertices per raster")
@@ -184,7 +223,12 @@ void get_parameters(int argc, char **argv, query_context &global_ctx){
 		cout << desc << "\n";
 		exit(0);
 	}
-	po::notify(vm);
+	try{
+		po::notify(vm);
+	}catch(const po::error &error){
+		cerr << error.what() << endl;
+		exit(EXIT_FAILURE);
+	}
 	if(global_ctx.vpr <= 0){
 		cerr << "vpr must be greater than 0" << endl;
 		exit(EXIT_FAILURE);
@@ -200,7 +244,12 @@ void get_parameters(int argc, char **argv, query_context &global_ctx){
 
 	global_ctx.use_approximation = vm.count("approximation");
 	global_ctx.use_hierarchy = vm.count("hierarchy");
+	global_ctx.geography = !vm.count("planar");
 
-	assert(global_ctx.approx_confidence >= 0.0f && global_ctx.approx_confidence <= 1.0f);
+	if(global_ctx.within_distance < 0 || !(global_ctx.approx_confidence >= 0 && global_ctx.approx_confidence <= 1)
+			|| !(global_ctx.merge_threshold >= 0 && global_ctx.merge_threshold <= 1)){
+		cerr << "Distance must be nonnegative, confidence and merge thresholds must be in [0, 1]" << endl;
+		exit(EXIT_FAILURE);
+	}
 
 }

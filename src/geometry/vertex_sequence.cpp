@@ -98,20 +98,20 @@ void VertexSequence::print(bool complete_ring){
 	cout<<")";
 }
 
-double VertexSequence::area(){
-	double a = 0.0f;
-	double b = 0.0f;
-
+static double ring_area(const Point *p, int num_vertices){
+	double sum = 0.0;
 	for(int i = 0; i < num_vertices - 1; i ++){
-		int j = i + 1;
-        a += p[i].x * p[j].y;
-        b += p[i].y * p[j].x;
+		sum += double(p[i].x) * p[i+1].y - double(p[i].y) * p[i+1].x;
 	}
-	return abs(a - b) / 2.0;
+	return sum * 0.5;
+}
+
+double VertexSequence::area(){
+	return abs(ring_area(p, num_vertices));
 }
 
 bool VertexSequence::clockwise(){
-	return area()<0;
+	return ring_area(p, num_vertices) < 0;
 }
 
 void VertexSequence::reverse(){
@@ -150,9 +150,14 @@ vector<Vertex *> VertexSequence::pack_to_polyline(){
 }
 
 box *VertexSequence::getMBR(){
-	box *mbr = new box();
+	if(num_vertices == 0) return new box();
+	box *mbr = new box(p[0].x, p[0].y, p[0].x, p[0].y);
 	float bias = 1e-9;
 	for(int i=0;i<num_vertices;i++){
+		if(!isfinite(p[i].x) || !isfinite(p[i].y)){
+			cerr << "Invalid polygon coordinate" << endl;
+			exit(EXIT_FAILURE);
+		}
 		mbr->low[0] = min(mbr->low[0], (double)p[i].x);
 		mbr->high[0] = max(mbr->high[0], (double)p[i].x);
 		mbr->low[1] = min(mbr->low[1], (double)p[i].y);
@@ -213,7 +218,10 @@ size_t VertexSequence::decode(char *source){
 	decoded += num_vertices*sizeof(Point);
 	// num_vertices ++;
 	// p[num_vertices - 1] = p[0]; 
-	assert(p[0] == p[num_vertices - 1]);
+	if(p[0] != p[num_vertices - 1]){
+		cerr << "Polygon ring must be closed" << endl;
+		exit(EXIT_FAILURE);
+	}
 	return decoded;
 }
 

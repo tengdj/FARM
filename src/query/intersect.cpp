@@ -5,11 +5,8 @@ RTree<Farm *, double, 2, double> rtree;
 bool MySearchCallback(Farm *obj, void *arg)
 {
 	query_context *ctx = (query_context *)arg;
-	query_context *gctx = ctx->global_ctx;
-
 	Farm *target = (Farm *)ctx->target;
-	ctx->object_pairs.push_back(make_pair(obj->id, target->id + gctx->source_objects.size()));
-
+	ctx->object_pairs.emplace_back(obj->id, target->id);
 	return true;
 }
 
@@ -54,8 +51,7 @@ int main(int argc, char** argv) {
 
 	log("total %zu pairs found", global_ctx.num_pairs);
 	if(global_ctx.num_pairs == 0){
-		global_ctx.print_stats();
-		logt("query finished", start);
+		global_ctx.finish_query(start);
 		return 0;
 	}
 
@@ -68,15 +64,11 @@ int main(int argc, char** argv) {
 	logt("preprocess for gpu finished", start);
 
 	start = get_cur_time();
-	if(global_ctx.batch_size == 0) global_ctx.batch_size = global_ctx.num_pairs;
-	for(size_t i = 0; i < global_ctx.num_pairs; i += global_ctx.batch_size){
-		global_ctx.index = i;
-		global_ctx.index_end = min(i + global_ctx.batch_size, global_ctx.num_pairs);
-		cuda_intersect(&global_ctx);
-	}
+	global_ctx.index = 0;
+	global_ctx.index_end = global_ctx.num_pairs;
+	cuda_intersect(&global_ctx);
 
-	global_ctx.print_stats();
-	logt("query finished", start);
+	global_ctx.finish_query(start);
 
 	return 0;
 }

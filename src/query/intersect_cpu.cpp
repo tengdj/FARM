@@ -76,8 +76,7 @@ int main(int argc, char** argv) {
 	logt("rtree filtering finished", start);
 	log("total %zu pairs found", global_ctx.num_pairs);
 	if(global_ctx.num_pairs == 0){
-		global_ctx.print_stats();
-		logt("query finished", start);
+		global_ctx.finish_query(start);
 		return 0;
 	}
 
@@ -91,8 +90,7 @@ int main(int argc, char** argv) {
 	global_ctx.target_num = global_ctx.num_pairs;
 	global_ctx.run_worker_threads(query);
 
-	global_ctx.print_stats();
-	logt("query finished", start);
+	global_ctx.finish_query(start);
 
 	return 0;
 }

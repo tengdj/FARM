@@ -9,7 +9,8 @@ double fast_box_max_distance(const box &source, const box &target, bool geograph
 	float target_x[2] = {(float)target.low[0], (float)target.high[0]};
 	float target_y[2] = {(float)target.low[1], (float)target.high[1]};
 	double max_dist_sq = 0.0;
-	double longitude_degree = geography ? degree_per_kilometer_longitude(source.low[1]) : 1.0;
+	double latitude = max({0.0, min(source.low[1], target.low[1]), -max(source.high[1], target.high[1])});
+	double longitude_degree = geography ? degree_per_kilometer_longitude(latitude) : 1.0;
 
 	for(int sx = 0; sx < 2; sx ++){
 		for(int sy = 0; sy < 2; sy ++){
@@ -149,6 +150,7 @@ struct WithinCandidate {
 	double dist_apx;
 	double dist_low;
 	double dist_high;
+	double normalized_mean;
 	int source_id;
 	int target_id;
 
@@ -159,37 +161,19 @@ struct WithinCandidate {
 	}
 };
 
-double calculate_within_probability(const WithinCandidate &candidate, double within_distance)
-{
-	if(within_distance < candidate.dist_low) return 0.0;
-	if(within_distance >= candidate.dist_high) return 1.0;
-
-	double span = candidate.dist_high - candidate.dist_low;
-	if(span <= 0.0) return within_distance >= candidate.dist_low ? 1.0 : 0.0;
-
-	double ratio = (within_distance - candidate.dist_low) / span;
-	double mean = (candidate.dist_apx - candidate.dist_low) / span;
-	ratio = min(1.0, max(0.0, ratio));
-	mean = min(1.0, max(0.0, mean));
-
-	double stddev = 0.3 * mean;
-	if(stddev <= 0.0) return ratio >= mean ? 1.0 : 0.0;
-
-	double probability = 0.5 * (1.0 + erf((ratio - mean) / (stddev * sqrt(2.0))));
-	return min(1.0, max(0.0, probability));
-}
-
 bool approximate_within_candidates(const vector<WithinCandidate> &candidate_pairs, query_context *ctx)
 {
 	vector<double> probabilities;
 	probabilities.reserve(candidate_pairs.size());
 	for(const WithinCandidate &candidate : candidate_pairs){
-		probabilities.push_back(calculate_within_probability(candidate, ctx->within_distance));
+		probabilities.push_back(calculate_within_probability(candidate.normalized_mean,
+			candidate.dist_low, candidate.dist_high, static_cast<double>(ctx->within_distance)));
 	}
 
-	auto sort_timer = ctx->profiler.scoped(ProfileStage::WithinRefineCandidateSort);
-	sort(probabilities.begin(), probabilities.end(), greater<double>());
-	sort_timer.stop();
+	{
+		auto sort_timer = ctx->profiler.scoped(ProfileStage::WithinRefineCandidateSort);
+		sort(probabilities.begin(), probabilities.end(), greater<double>());
+	}
 
 	double no_within_probability = 1.0;
 	for(double probability : probabilities){
@@ -253,8 +237,9 @@ void seed_within_initial_pairs(Farm *source, Farm *target, query_context *ctx,
 }
 
 WithinLayerPlan build_within_layer_plan(Farm *source, Farm *target, int &source_level, int &target_level,
-	size_t current_pair_count)
+	size_t current_pair_count, QueryProfiler &profiler)
 {
+	auto timer = profiler.scoped(ProfileStage::WithinRasterLayerSetup);
 	Hraster *source_layers = source->get_layers();
 	Hraster *target_layers = target->get_layers();
 	uint source_last_level = source->get_num_layers() - 1;
@@ -325,19 +310,21 @@ public:
 	{
 		if(source_id != last_source_id){
 			cached_source_box = fast_pixel_box(*plan.source_layer, source_id, plan.source_dimx);
-			cached_inv_lon = geography
-				? 1.0 / degree_per_kilometer_longitude(cached_source_box.low[1])
-				: 1.0;
 			last_source_id = source_id;
 		}
 
+		// Longitude spans fewer kilometres near the poles. Bound both cells together.
+		double low_y = min(cached_source_box.low[1], box2_lowy);
+		double high_y = max(cached_source_box.high[1], box2_highy);
+		double max_scale = geography ? 1.0 / degree_per_kilometer_longitude(max({0.0, low_y, -high_y})) : 1.0;
 		double max_distance_sq = fast_box_max_distance_sq(cached_source_box, box2_lowx, box2_lowy,
-			box2_highx, box2_highy, cached_inv_lon, inv_lat);
+			box2_highx, box2_highy, max_scale, inv_lat);
 		if(max_distance_sq <= within_distance_sq){
 			return true;
 		}
+		double min_scale = geography ? 1.0 / degree_per_kilometer_longitude(max(-low_y, high_y)) : 1.0;
 		double min_distance_sq = fast_box_min_distance_sq(cached_source_box, box2_lowx, box2_lowy,
-			box2_highx, box2_highy, cached_inv_lon, inv_lat);
+			box2_highx, box2_highy, min_scale, inv_lat);
 		if(min_distance_sq <= within_distance_sq){
 			next_pairs.emplace_back(source_id, target_id);
 		}
@@ -402,7 +389,6 @@ public:
 	double inv_lat;
 	int last_source_id = -1;
 	box cached_source_box;
-	double cached_inv_lon = 1.0;
 	double target_lowx;
 	double target_lowy;
 	double target_step_x;
@@ -516,18 +502,16 @@ void build_within_refine_candidates(Farm *source, Farm *target, query_context *c
 	for(const auto &pair : pairs){
 		int source_id = pair.first;
 		int target_id = pair.second;
-		auto pf = classifyPixel(source->get_areas(source_id) + target->get_areas(target_id),
-			source->get_pixel_area() + target->get_pixel_area(),
+		const double mean = within_pair_mean(source->get_fullness(source_id), source->get_pixel_area(),
+			target->get_fullness(target_id), target->get_pixel_area(),
 			static_cast<uint8_t>(ctx->bitwidth));
 
 		auto source_box = fast_pixel_box(*source, source_id, base_source_dimx);
 		auto target_box = fast_pixel_box(*target, target_id, base_target_dimx);
 		double dist_low = source_box.distance(target_box, ctx->geography);
 		double dist_high = fast_box_max_distance(source_box, target_box, ctx->geography);
-		double mean = (1 - pf / static_cast<double>(
-			status_category_count(static_cast<uint8_t>(ctx->bitwidth)))) * 0.55;
 		double dist_apx = dist_low + mean * (dist_high - dist_low);
-		candidate_pairs.push_back({dist_apx, dist_low, dist_high, source_id, target_id});
+		candidate_pairs.push_back({dist_apx, dist_low, dist_high, mean, source_id, target_id});
 	}
 }
 
@@ -545,6 +529,7 @@ vector<double> build_within_suffix_min_dist(query_context *ctx, const vector<Wit
 bool refine_within_candidates(Farm *source, Farm *target, query_context *ctx,
 	const vector<WithinCandidate> &candidate_pairs, const vector<double> &suffix_min_dist)
 {
+	auto exact_timer = ctx->profiler.scoped(ProfileStage::WithinRefineExact);
 	double min_dist = std::numeric_limits<double>::infinity();
 	for(size_t pair_id = 0; pair_id < candidate_pairs.size(); pair_id ++){
 		const WithinCandidate &candidate = candidate_pairs[pair_id];
@@ -553,50 +538,30 @@ bool refine_within_candidates(Farm *source, Farm *target, query_context *ctx,
 		uint32_t target_num_sequences = target->get_num_sequences(candidate.target_id);
 		uint32_t source_sequence_offset = source->get_offset(candidate.source_id);
 		uint32_t target_sequence_offset = target->get_offset(candidate.target_id);
-#if FARM_PROFILE_QUERY
-		{
-			auto timer = ctx->profiler.scoped(ProfileStage::WithinRefinePrepare);
-			ctx->profiler.add_count(ProfileCount::WithinRefinePixels, 2);
-			for(uint32_t i = 0; i < source_num_sequences; i ++){
-				ctx->profiler.add_count(ProfileCount::WithinRefineEdges,
-					source->get_edge_sequence(source_sequence_offset + i).second);
-			}
-			for(uint32_t j = 0; j < target_num_sequences; j ++){
-				ctx->profiler.add_count(ProfileCount::WithinRefineEdges,
-					target->get_edge_sequence(target_sequence_offset + j).second);
-			}
-		}
-#endif
-
-		auto exact_timer = ctx->profiler.scoped(ProfileStage::WithinRefineExact);
+		ctx->profiler.add_count(ProfileCount::WithinRefinePixels, 2);
 		for(uint32_t i = 0; i < source_num_sequences; i ++){
 			auto source_range = source->get_edge_sequence(source_sequence_offset + i);
+			ctx->profiler.add_count(ProfileCount::WithinRefineEdges, source_range.second);
 			for(uint32_t j = 0; j < target_num_sequences; j ++){
 				auto target_range = target->get_edge_sequence(target_sequence_offset + j);
-				if(source_range.second < 2 || target_range.second < 2) continue;
+				// Count each visited target sequence once per pixel pair.
+				if(i == 0) ctx->profiler.add_count(ProfileCount::WithinRefineEdges, target_range.second);
+				// Edge sequences store segment counts. Distance kernels take vertex counts.
 				double dist = segment_to_segment_within_batch(target->get_boundary()->p + target_range.first,
-					source->get_boundary()->p + source_range.first, target_range.second, source_range.second,
+					source->get_boundary()->p + source_range.first, target_range.second + 1, source_range.second + 1,
 					ctx->within_distance, ctx->geography);
 
 				min_dist = min(dist, min_dist);
 				if(min_dist <= ctx->within_distance){
-					exact_timer.stop();
 					return true;
 				}
 			}
 		}
-		exact_timer.stop();
 		if(min_dist > ctx->within_distance && min_dist < reference_dist){
 			return false;
 		}
 	}
 	return false;
-}
-
-Point interpolate_edge(Point *vertices, uint32_t edge_id, double param)
-{
-	Point d = vertices[edge_id + 1] - vertices[edge_id];
-	return vertices[edge_id] + d * static_cast<float>(param);
 }
 
 int collinear_direction(const Point &a, const Point &b, double eps_sq)
@@ -639,7 +604,7 @@ double positive_double_area(Point *vertices, int num_vertices)
 	return fabs(signed_double_area(vertices, num_vertices));
 }
 
-bool point_on_segment(const Point &p, const Point &a, const Point &b)
+bool point_on_segment(const AreaVertex &p, const Point &a, const Point &b)
 {
 	const double cross = (double)(p.y - a.y) * (b.x - a.x) - (double)(p.x - a.x) * (b.y - a.y);
 	if(fabs(cross) > 1e-9){
@@ -653,7 +618,7 @@ bool point_on_segment(const Point &p, const Point &a, const Point &b)
 	return dot <= len_sq + 1e-9;
 }
 
-PartitionStatus point_in_ring(const Point &p, Point *vertices, int num_vertices)
+PartitionStatus point_in_ring(const AreaVertex &p, Point *vertices, int num_vertices)
 {
 	bool inside = false;
 	for(int i = 0; i < num_vertices - 1; i ++){
@@ -674,7 +639,8 @@ PartitionStatus point_in_ring(const Point &p, Point *vertices, int num_vertices)
 
 bool ring_covers_ring(Farm *container, Farm *subject)
 {
-	if(!container->getMBB()->contain(*subject->getMBB())){
+	// A coarser grid can extend beyond the container even when the ring is inside.
+	if(!container->getMBB()->contain(subject->get_boundary()->p[0])){
 		return false;
 	}
 
@@ -685,7 +651,8 @@ bool ring_covers_ring(Farm *container, Farm *subject)
 	int subject_num_vertices = subject->get_num_vertices();
 
 	for(int i = 0; i < subject_num_vertices - 1; i ++){
-		PartitionStatus status = point_in_ring(subject_vertices[i], container_vertices, container_num_vertices);
+		PartitionStatus status = point_in_ring({subject_vertices[i].x, subject_vertices[i].y},
+			container_vertices, container_num_vertices);
 		if(status == OUT){
 			return false;
 		}
@@ -693,8 +660,7 @@ bool ring_covers_ring(Farm *container, Farm *subject)
 			has_inside_point = true;
 		}
 
-		Point mid((subject_vertices[i].x + subject_vertices[i + 1].x) * 0.5f,
-			(subject_vertices[i].y + subject_vertices[i + 1].y) * 0.5f);
+		AreaVertex mid = interpolate_area_vertex(subject_vertices, i, 0.5);
 		status = point_in_ring(mid, container_vertices, container_num_vertices);
 		if(status == OUT){
 			return false;
@@ -821,14 +787,10 @@ vector<EdgeGeometry> build_edge_geometries(Point *vertices, int num_vertices)
 	for(int i = 0; i < num_edges; i ++){
 		const Point &a = vertices[i];
 		const Point &b = vertices[i + 1];
-		float dx = b.x - a.x;
-		float dy = b.y - a.y;
+		double dx = double(b.x) - a.x;
+		double dy = double(b.y) - a.y;
 		edges.push_back({
-			(double)a.x,
-			(double)a.y,
-			(double)dx,
-			(double)dy,
-			(double)dx * dx + (double)dy * dy,
+			a.x, a.y, dx, dy, dx * dx + dy * dy,
 			min((double)a.x, (double)b.x),
 			max((double)a.x, (double)b.x),
 			min((double)a.y, (double)b.y),
@@ -958,11 +920,10 @@ struct EdgeSequencePairKey {
 	uint32_t target_len;
 };
 
-size_t collect_edge_sequence_pairs(Farm *source, Farm *target, const vector<int> &source_pixels,
+void collect_edge_sequence_pairs(Farm *source, Farm *target, const vector<int> &source_pixels,
 	vector<EdgeSequencePairKey> &sequence_pairs)
 {
 	sequence_pairs.reserve(source_pixels.size() * 4);
-	size_t candidate_pairs = 0;
 
 	for(auto p : source_pixels)
 	{
@@ -987,7 +948,6 @@ size_t collect_edge_sequence_pairs(Farm *source, Farm *target, const vector<int>
 				{
 					auto target_range = target->get_edge_sequence(target_offset + j);
 					assert(source_range.second != 0 && target_range.second != 0);
-					candidate_pairs ++;
 					sequence_pairs.push_back({
 						source_range.first,
 						source_range.second,
@@ -998,8 +958,6 @@ size_t collect_edge_sequence_pairs(Farm *source, Farm *target, const vector<int>
 			}
 		}
 	}
-
-	return candidate_pairs;
 }
 
 bool collect_intersections_from_sequence_pairs(Farm *source, Farm *target,
@@ -1160,7 +1118,7 @@ double point_length_sq(const Point &p)
 	return (double)p.x * p.x + (double)p.y * p.y;
 }
 
-PartitionStatus classify_shared_boundary_arc(const Point &sample, const Point &primary_dir,
+PartitionStatus classify_shared_boundary_arc(const AreaVertex &sample, const Point &primary_dir,
 	Farm *secondary, bool is_primary)
 {
 	if(point_length_sq(primary_dir) <= 1e-18){
@@ -1279,17 +1237,17 @@ PartitionStatus classify_overlap_pair_arc(const Intersection &inter1, const Inte
 	if(inter1.pair_id <= 0 || inter1.pair_id != inter2.pair_id){
 		return BORDER;
 	}
+	// The reverse arc between the same two endpoints traverses the rest of the ring.
 	if(!is_primary){
-		return OUT;
+		return inter1.edge_target_id == inter2.edge_target_id && inter2.u > inter1.u + eps ? OUT : BORDER;
 	}
 	if(inter1.edge_source_id != inter2.edge_source_id || inter2.t <= inter1.t + eps){
 		return BORDER;
 	}
 
-	Point source_p1 = interpolate_edge(source_vertices, inter1.edge_source_id, inter1.t);
-	Point source_p2 = interpolate_edge(source_vertices, inter2.edge_source_id, inter2.t);
+	Point source_dir = source_vertices[inter1.edge_source_id + 1] - source_vertices[inter1.edge_source_id];
 	Point target_dir = target_vertices[inter1.edge_target_id + 1] - target_vertices[inter1.edge_target_id];
-	return same_direction(source_p2 - source_p1, target_dir) ? IN : OUT;
+	return same_direction(source_dir, target_dir) ? IN : OUT;
 }
 
 struct ClassifyArcStats {
@@ -1298,7 +1256,6 @@ struct ClassifyArcStats {
 	size_t shared_boundary_direct = 0;
 	size_t shared_boundary_scan = 0;
 	size_t border_refine = 0;
-	size_t overlap_direct = 0;
 };
 
 void normalize_edge_param(int &edge_id, double &param, int num_edges, bool is_first)
@@ -1321,12 +1278,11 @@ PartitionStatus classify_intersection_arc(const Intersection &inter1, const Inte
 										  const vector<EdgeGeometry> &source_edges,
 										  const vector<EdgeGeometry> &target_edges,
 										  Farm *secondary, bool is_primary, bool has_collinear_overlap,
-										  ClassifyArcStats *stats = nullptr)
+										  ClassifyArcStats &stats)
 {
 	if(has_collinear_overlap){
 		PartitionStatus overlap_status = classify_overlap_pair_arc(inter1, inter2, source_vertices, target_vertices, is_primary);
 		if(overlap_status != BORDER){
-			if(stats) stats->overlap_direct ++;
 			return overlap_status;
 		}
 	}
@@ -1335,35 +1291,23 @@ PartitionStatus classify_intersection_arc(const Intersection &inter1, const Inte
 	uint32_t raw_edge2 = is_primary ? inter2.edge_source_id : inter2.edge_target_id;
 	double param1 = is_primary ? inter1.t : inter1.u;
 	double param2 = is_primary ? inter2.t : inter2.u;
-	Point p1 = interpolate_edge(primary_vertices, raw_edge1, param1);
-	Point p2 = interpolate_edge(primary_vertices, raw_edge2, param2);
-
 	int edge1 = raw_edge1;
 	int edge2 = raw_edge2;
 	int num_edges = primary_num_vertices - 1;
 	normalize_edge_param(edge1, param1, num_edges, true);
 	normalize_edge_param(edge2, param2, num_edges, false);
 
-	Point sample;
-	Point primary_dir;
-	if (edge1 == edge2 && param1 < param2)
-	{
-		sample = (p1 + p2) * 0.5f;
-		primary_dir = p2 - p1;
-	}
-	else
-	{
-		sample = (p1 + primary_vertices[edge1 + 1]) * 0.5f;
-		primary_dir = primary_vertices[edge1 + 1] - p1;
-	}
+	const double end_param = edge1 == edge2 && param1 < param2 ? param2 : 1.0;
+	const AreaVertex sample = interpolate_area_vertex(primary_vertices, edge1, (param1 + end_param) * 0.5);
+	const Point primary_dir = primary_vertices[edge1 + 1] - primary_vertices[edge1];
 
 	if(has_collinear_overlap){
 		PartitionStatus shared_status = classify_shared_boundary_arc_direct(inter1, inter2,
 			sample.x, sample.y, primary_dir.x, primary_dir.y, source_edges, target_edges, is_primary);
 		if(shared_status != BORDER){
-			if(stats){
-				stats->shared_boundary ++;
-				stats->shared_boundary_direct ++;
+			if constexpr(FARM_PROFILE_QUERY == 2){
+				stats.shared_boundary ++;
+				stats.shared_boundary_direct ++;
 			}
 			return shared_status;
 		}
@@ -1376,21 +1320,21 @@ PartitionStatus classify_intersection_arc(const Intersection &inter1, const Inte
 	int pix = secondary->get_id(xoff, yoff);
 	PartitionStatus st = (fabs(rem_x) < 1e-9 || fabs(rem_y) < 1e-9) ? BORDER : secondary->show_status(pix);
 	if (st != BORDER){
-		if(stats) stats->raster_direct ++;
+		if constexpr(FARM_PROFILE_QUERY == 2) stats.raster_direct ++;
 		return st;
 	}
 	if(has_collinear_overlap){
 		PartitionStatus shared_status = classify_shared_boundary_arc(sample, primary_dir, secondary, is_primary);
 		if(shared_status != BORDER){
-			if(stats){
-				stats->shared_boundary ++;
-				stats->shared_boundary_scan ++;
+			if constexpr(FARM_PROFILE_QUERY == 2){
+				stats.shared_boundary ++;
+				stats.shared_boundary_scan ++;
 			}
 			return shared_status;
 		}
 	}
 
-	if(stats) stats->border_refine ++;
+	if constexpr(FARM_PROFILE_QUERY == 2) stats.border_refine ++;
 	box bx = secondary->get_pixel_box(xoff, yoff);
 	bool ret = false;
 	for (uint32_t e = 0; e < secondary->get_num_sequences(pix); e++)
@@ -1401,7 +1345,7 @@ PartitionStatus classify_intersection_arc(const Intersection &inter1, const Inte
 		{
 			Point v1 = secondary->get_boundary()->p[pos + k];
 			Point v2 = secondary->get_boundary()->p[pos + k + 1];
-			if (sample == v1 || sample == v2)
+			if ((sample.x == v1.x && sample.y == v1.y) || (sample.x == v2.x && sample.y == v2.y))
 				return BORDER;
 
 			if ((v1.y >= sample.y) != (v2.y >= sample.y))
@@ -1483,23 +1427,21 @@ void classify_intersection_arcs(vector<Intersection> &inters,
 		Intersection &next = inters[(i + 1) % num_intersections];
 
 		if(is_proper_crossing_intersection(inter)){
-			proper_count ++;
+			if constexpr(FARM_PROFILE_QUERY == 2) proper_count ++;
 			inter.status = classify_proper_crossing_arc(inter, source_vertices, target_vertices, is_primary);
-		}else if(has_collinear_overlap && is_overlap_arc(inter, next)){
-			overlap_count ++;
-			inter.status = classify_intersection_arc(inter, next, primary_vertices, primary_num_vertices,
-				source_vertices, target_vertices,
-				source_edges, target_edges,
-				secondary, is_primary, has_collinear_overlap, &stats);
 		}else{
-			fallback_count ++;
+			if constexpr(FARM_PROFILE_QUERY == 2){
+				if(has_collinear_overlap && is_overlap_arc(inter, next)) overlap_count ++;
+				else fallback_count ++;
+			}
 			inter.status = classify_intersection_arc(inter, next, primary_vertices, primary_num_vertices,
 				source_vertices, target_vertices,
 				source_edges, target_edges,
-				secondary, is_primary, has_collinear_overlap, &stats);
+				secondary, is_primary, has_collinear_overlap, stats);
 		}
 	}
 
+	if constexpr(FARM_PROFILE_QUERY != 2) return;
 	if(is_primary){
 		ctx->profiler.add_count(ProfileCount::IntersectionClassifySourceProper, proper_count);
 		ctx->profiler.add_count(ProfileCount::IntersectionClassifySourceOverlap, overlap_count);
@@ -1534,8 +1476,8 @@ double accumulate_arc_area(Point *vertices, int num_vertices, int edge1, double 
 		return 0.0;
 	}
 
-	Point p1 = interpolate_edge(vertices, edge1, param1);
-	Point p2 = interpolate_edge(vertices, edge2, param2);
+	AreaVertex p1 = interpolate_area_vertex(vertices, edge1, param1);
+	AreaVertex p2 = interpolate_area_vertex(vertices, edge2, param2);
 	double a = 0.0;
 	double b = 0.0;
 	double last_x = p1.x;
@@ -1857,6 +1799,14 @@ void Farm::init_pixels()
 	vertical = new Grid_line(dimx);
 }
 
+// Assign vertices on a grid line to the same half-open cell at every resolution.
+static double grid_coordinate(double offset, double inv_step)
+{
+	double value = offset * inv_step;
+	double nearest = static_cast<int>(value + 0.5);
+	return abs(value - nearest) <= 4 * DBL_EPSILON * nearest ? nearest : value;
+}
+
 void Farm::evaluate_edges()
 {
 	vector<vector<double>> horizontal_intersect_info(dimy + 1);
@@ -1884,6 +1834,10 @@ void Farm::evaluate_edges()
 		edges_info[bucket].emplace_back(type, edge_id);
 	};
 
+	const double inv_step_x = 1.0 / step_x;
+	const double inv_step_y = 1.0 / step_y;
+	int end_idx_x = clamp(int(grid_coordinate(boundary->p[0].x - start_x, inv_step_x)), 0, dimx - 1);
+	int end_idx_y = clamp(int(grid_coordinate(boundary->p[0].y - start_y, inv_step_y)), 0, dimy - 1);
 	for (int i = 0; i < boundary->num_vertices - 1; i++)
 	{
 		double x1 = boundary->p[i].x;
@@ -1891,10 +1845,11 @@ void Farm::evaluate_edges()
 		double x2 = boundary->p[i + 1].x;
 		double y2 = boundary->p[i + 1].y;
 
-		int start_idx_x = min(dimx - 1, double_to_int((x1 - start_x) / step_x));
-		int end_idx_x = min(dimx - 1, double_to_int((x2 - start_x) / step_x));
-		int start_idx_y = min(dimy - 1, double_to_int((y1 - start_y) / step_y));
-		int end_idx_y = min(dimy - 1, double_to_int((y2 - start_y) / step_y));
+		// Match the half-open cells used for area integration in calculate_fullness().
+		int start_idx_x = end_idx_x;
+		int start_idx_y = end_idx_y;
+		end_idx_x = clamp(int(grid_coordinate(x2 - start_x, inv_step_x)), 0, dimx - 1);
+		end_idx_y = clamp(int(grid_coordinate(y2 - start_y, inv_step_y)), 0, dimy - 1);
 
 		int cur_x = start_idx_x;
 		int cur_y = start_idx_y;
@@ -2027,13 +1982,15 @@ void Farm::calculate_fullness()
     double pixel_area_val = step_x * step_y;
 
     int num_verts = boundary->num_vertices;
+    double p2x = grid_coordinate(boundary->p[0].x - origin_x, inv_step_x);
+    double p2y = grid_coordinate(boundary->p[0].y - origin_y, inv_step_y);
     for (int i = 0; i < num_verts - 1; ++i) {
-        double p1x = (boundary->p[i].x - origin_x) * inv_step_x;
-        double p1y = (boundary->p[i].y - origin_y) * inv_step_y;
-        double p2x = (boundary->p[i+1].x - origin_x) * inv_step_x;
-        double p2y = (boundary->p[i+1].y - origin_y) * inv_step_y;
+        double p1x = p2x;
+        double p1y = p2y;
+        p2x = grid_coordinate(boundary->p[i+1].x - origin_x, inv_step_x);
+        p2y = grid_coordinate(boundary->p[i+1].y - origin_y, inv_step_y);
         
-	        if (abs(p1y - p2y) < 1e-9) continue;
+        if (p1y == p2y) continue;
 
         double dx = p2x - p1x;
         double dy = p2y - p1y;
@@ -2060,7 +2017,8 @@ void Farm::calculate_fullness()
         
         double t_prev = 0.0;
         
-        while (t_prev < 1.0 - 1e-9) {
+        // A short final interval can still contribute a nonzero area in the last cell.
+        while (t_prev < 1.0) {
             int safe_x = max(0, min(dimx - 1, x));
             int safe_y = max(0, min(dimy - 1, y));
             int idx = get_id(safe_x, safe_y);
@@ -2133,19 +2091,8 @@ void Farm::calculate_fullness()
 			}
 			else
 			{
-				assert(false); // Unexpected case
-				// A partial non-edge pixel would have no edge sequence to refine;
-				// snap it to a terminal state to keep status/offset consistent.
-				if (final_area >= pixel_area_val * 0.5)
-				{
-					set_status(idx, status_max_value(bitwidth));
-					areas[idx] = pixel_area_val;
-				}
-				else
-				{
-					set_status(idx, 0);
-					areas[idx] = 0.0;
-				}
+				fprintf(stderr, "Partial cell (%d,%d) without edges in polygon %zu\n", x, y, id);
+				exit(EXIT_FAILURE);
 			}
         }
     }
@@ -2280,6 +2227,7 @@ void Farm::merge_status(Hraster &parent, const Hraster &child)
 		{
 			const auto [child_start_x, child_end_x] = x_ranges[x];
 			double merged_area = 0.0;
+			bool has_boundary = false;
 
 			for (int child_y = child_start_y; child_y <= child_end_y; ++child_y)
 			{
@@ -2287,12 +2235,19 @@ void Farm::merge_status(Hraster &parent, const Hraster &child)
 				for (int child_x = child_start_x; child_x <= child_end_x; ++child_x)
 				{
 					merged_area += child_areas[child_row + child_x];
+					uint8_t value = child.get_fullness(child_row + child_x);
+					has_boundary |= value != 0 && value != status_max_value(bitwidth);
 				}
 			}
 
 			const int parent_id = parent_row + x;
 			parent.set_area(parent_id, merged_area);
-			parent.set_status(parent_id, classifyPixel(merged_area, parent_pixel_area, bitwidth));
+			uint8_t fullness = classifyPixel(merged_area, parent_pixel_area, bitwidth);
+			// A boundary on a grid line can contribute zero area and still touch another polygon.
+			if(has_boundary){
+				fullness = clamp<uint8_t>(fullness, 1, status_max_value(bitwidth) - 1);
+			}
+			parent.set_status(parent_id, fullness);
 		}
 	}
 }
@@ -2441,56 +2396,54 @@ bool Farm::intersect(Farm *target, query_context *ctx, bool approximation)
 	QueryProfileCall profile(ctx->profiler, ProfileStage::IntersectTotal, ProfileStage::IntersectRaster);
 	vector<tuple<double, int, int>> candidate_pairs;
 
-	auto candidate_build_timer = ctx->profiler.scoped(ProfileStage::IntersectCandidateBuild);
-	vector<int> pxs = retrieve_pixels(target->getMBB());
-	for (auto pa : pxs)
 	{
-		auto source_status = show_status(pa);
-		if(source_status == OUT) continue;
-		box bx = get_pixel_box(get_x(pa), get_y(pa));
-		vector<int> tpxs = target->retrieve_pixels(&bx);
-		for (auto pb : tpxs)
+		auto candidate_build_timer = ctx->profiler.scoped(ProfileStage::IntersectCandidateBuild);
+		vector<int> pxs = retrieve_pixels(target->getMBB());
+		for (auto pa : pxs)
 		{
-			// evaluate the state
-			auto target_status = target->show_status(pb);
-			if (target_status == OUT) continue;
-			if(source_status == IN) {
-				candidate_build_timer.stop();
-				return profile.finish(true);
-			}
-			if(source_status == BORDER && target_status == IN){
-				box target_box = target->get_pixel_box(target->get_x(pb), target->get_y(pb));
-				if(border_pixel_intersects_box(pa, target_box, ctx)){
-					candidate_build_timer.stop();
-					return profile.finish(true);
+			auto source_status = show_status(pa);
+			if(source_status == OUT) continue;
+			box bx = get_pixel_box(get_x(pa), get_y(pa));
+			vector<int> tpxs = target->retrieve_pixels(&bx);
+			for (auto pb : tpxs)
+			{
+				// evaluate the state
+				auto target_status = target->show_status(pb);
+				if (target_status == OUT) continue;
+				if(source_status == IN) {
+					return true;
 				}
-				continue;
+				if(source_status == BORDER && target_status == IN){
+					box target_box = target->get_pixel_box(target->get_x(pb), target->get_y(pb));
+					if(border_pixel_intersects_box(pa, target_box, ctx)){
+						return true;
+					}
+					continue;
+				}
+				assert(source_status == BORDER && target_status == BORDER);
+				auto s_p_low = decodePixelArea(pa, true);
+				auto s_p_high = decodePixelArea(pa, false);
+				auto t_p_low = target->decodePixelArea(pb, true);
+				auto t_p_high = target->decodePixelArea(pb, false);
+				auto pixel_area = max(get_pixel_area(), target->get_pixel_area());
+				if(s_p_low + t_p_low >= pixel_area){
+					return true;
+				}
+				auto s_p_apx = (s_p_low + s_p_high) / 2;
+				auto t_p_apx = (t_p_low + t_p_high) / 2;
+				auto prob = (s_p_apx + t_p_apx) / pixel_area;
+				prob = min(1.0, max(0.0, prob));
+				candidate_pairs.push_back({prob, pa, pb});
 			}
-			assert(source_status == BORDER && target_status == BORDER);
-			auto s_p_low = decodePixelArea(pa, true);
-			auto s_p_high = decodePixelArea(pa, false);
-			auto t_p_low = target->decodePixelArea(pb, true);
-			auto t_p_high = target->decodePixelArea(pb, false);
-			auto pixel_area = max(get_pixel_area(), target->get_pixel_area());
-			if(s_p_low + t_p_low >= pixel_area){
-				candidate_build_timer.stop();
-				return profile.finish(true);
-			}
-			auto s_p_apx = (s_p_low + s_p_high) / 2;
-			auto t_p_apx = (t_p_low + t_p_high) / 2;
-			auto prob = (s_p_apx + t_p_apx) / pixel_area;
-			prob = min(1.0, max(0.0, prob));
-			candidate_pairs.push_back({prob, pa, pb});
 		}
 	}
 
-	candidate_build_timer.stop();
-
-	auto sort_timer = ctx->profiler.scoped(ProfileStage::IntersectCandidateSort);
-	sort(candidate_pairs.begin(), candidate_pairs.end(), [](const auto& a, const auto& b) {
-		return a > b;
-	});
-	sort_timer.stop();
+	{
+		auto sort_timer = ctx->profiler.scoped(ProfileStage::IntersectCandidateSort);
+		sort(candidate_pairs.begin(), candidate_pairs.end(), [](const auto& a, const auto& b) {
+			return a > b;
+		});
+	}
 
 	if(approximation){
 		double no_intersect_prob = 1.0;
@@ -2498,47 +2451,36 @@ bool Farm::intersect(Farm *target, query_context *ctx, bool approximation)
 			auto prob = get<0>(candidate_pairs[pair_id]);
 			no_intersect_prob *= (1.0 - prob);
 			if(1.0 - no_intersect_prob >= ctx->approx_confidence){
-				return profile.finish(true);
+				return true;
 			}
 		}
-		return profile.finish(false);
+		return false;
 	}
 
 	profile.finish_phase(ProfileStage::IntersectRefine);
 
-	auto exact_timer = ctx->profiler.scoped(ProfileStage::IntersectExactEdges);
-	for(int pair_id = 0; pair_id < candidate_pairs.size(); pair_id ++){
-		auto pa = get<1>(candidate_pairs[pair_id]);
-		auto pb = get<2>(candidate_pairs[pair_id]);
-		for (int i = 0; i < get_num_sequences(pa); i++)
-		{
-			auto r = get_edge_sequence(get_offset(pa) + i);
-			for (int j = 0; j < target->get_num_sequences(pb); j++)
+	{
+		auto exact_timer = ctx->profiler.scoped(ProfileStage::IntersectExactEdges);
+		for(int pair_id = 0; pair_id < candidate_pairs.size(); pair_id ++){
+			auto pa = get<1>(candidate_pairs[pair_id]);
+			auto pb = get<2>(candidate_pairs[pair_id]);
+			for (int i = 0; i < get_num_sequences(pa); i++)
 			{
-				auto r2 = target->get_edge_sequence(target->get_offset(pb) + j);
-				if (segment_intersect_batch(boundary->p + r.first, target->boundary->p + r2.first, r.second, r2.second))
+				auto r = get_edge_sequence(get_offset(pa) + i);
+				for (int j = 0; j < target->get_num_sequences(pb); j++)
 				{
-					exact_timer.stop();
-					return profile.finish(true);
+					auto r2 = target->get_edge_sequence(target->get_offset(pb) + j);
+					if (segment_intersect_batch(boundary->p + r.first, target->boundary->p + r2.first, r.second, r2.second))
+					{
+						return true;
+					}
 				}
 			}
 		}
 	}
-	exact_timer.stop();
 
 	auto contain_timer = ctx->profiler.scoped(ProfileStage::IntersectContainCheck);
-	if(contain(target->get_boundary()->p[0], ctx)){
-		contain_timer.stop();
-		return profile.finish(true);
-	}
-
-	if(target->contain(boundary->p[0], ctx)){
-		contain_timer.stop();
-		return profile.finish(true);
-	}
-	contain_timer.stop();
-
-	return profile.finish(false);
+	return contain(target->get_boundary()->p[0], ctx) || target->contain(boundary->p[0], ctx);
 }
 
 void Farm::intersection(Farm *target, query_context *ctx, bool approximation)
@@ -2553,7 +2495,6 @@ void Farm::intersection(Farm *target, query_context *ctx, bool approximation)
 	if(approximation){
 		double area = approximate_intersection_area(this, target, pxs);
 		write_intersection_area(output_ctx, area_idx, 2.0 * area);
-		profile.finish();
 		return;
 	}
 
@@ -2563,24 +2504,26 @@ void Farm::intersection(Farm *target, query_context *ctx, bool approximation)
 	bool has_collinear_overlap = false;
 
 	{
-		auto collect_timer = ctx->profiler.scoped(ProfileStage::IntersectionCollectEdges);
+		vector<EdgeSequencePairKey> sequence_pairs;
+		{
+			auto collect_timer = ctx->profiler.scoped(ProfileStage::IntersectionCollectEdges);
+			collect_edge_sequence_pairs(this, target, pxs, sequence_pairs);
+			ctx->profiler.add_count(ProfileCount::IntersectionEdgeSequencePairs, sequence_pairs.size());
+		}
+		profile.finish_phase(ProfileStage::IntersectionRefine);
+		auto crossing_timer = ctx->profiler.scoped(ProfileStage::IntersectionFindCrossings);
 		source_edges_for_classify = build_edge_geometries(boundary->p, get_num_vertices());
 		target_edges_for_classify = build_edge_geometries(target->boundary->p, target->get_num_vertices());
-		vector<EdgeSequencePairKey> sequence_pairs;
-		size_t edge_sequence_pairs = collect_edge_sequence_pairs(this, target, pxs, sequence_pairs);
 		has_collinear_overlap = collect_intersections_from_sequence_pairs(this, target,
 			source_edges_for_classify, target_edges_for_classify, sequence_pairs, inters);
-		ctx->profiler.add_count(ProfileCount::IntersectionEdgeSequencePairs, edge_sequence_pairs);
 	}
 
 	if (inters.empty())
 	{
 		write_intersection_area(output_ctx, area_idx, no_crossing_intersection_area(this, target));
-		profile.finish();
 		return;
 	}
 
-	profile.finish_phase(ProfileStage::IntersectionRefine);
 	ctx->profiler.add_count(ProfileCount::IntersectionRawIntersections, inters.size());
 
 	{
@@ -2591,7 +2534,6 @@ void Farm::intersection(Farm *target, query_context *ctx, bool approximation)
 	ctx->profiler.add_count(ProfileCount::IntersectionUniqueIntersections, num_inters);
 	if (num_inters == 0){
 		write_intersection_area(output_ctx, area_idx, no_crossing_intersection_area(this, target));
-		profile.finish();
 		return;
 	}
 
@@ -2629,14 +2571,22 @@ void Farm::intersection(Farm *target, query_context *ctx, bool approximation)
 	}
 
 	write_intersection_area(output_ctx, area_idx, area);
-
-	profile.finish();
-	return;
 }
 
 bool Farm::within(Farm *target, query_context *ctx, bool approximation)
 {
-	QueryProfileCall profile(ctx->profiler, ProfileStage::WithinTotal, ProfileStage::WithinRaster);
+	QueryProfileCall profile(ctx->profiler, ProfileStage::WithinTotal,
+		approximation ? ProfileStage::WithinRaster : ProfileStage::WithinRefine);
+	// A contained polygon has zero region distance even when its edges are far away.
+	if(!approximation){
+		{
+			auto timer = ctx->profiler.scoped(ProfileStage::WithinContainCheck);
+			if(contain(target->boundary->p[0], ctx) || target->contain(boundary->p[0], ctx)){
+				return true;
+			}
+		}
+		profile.finish_phase(ProfileStage::WithinRaster);
+	}
 
 	vector<pair<int, int>> current_pairs;
 	vector<pair<int, int>> next_pairs;
@@ -2644,15 +2594,9 @@ bool Farm::within(Farm *target, query_context *ctx, bool approximation)
 
 	int source_level = 0;
 	int target_level = 0;
-	while(true){
-		auto layer_setup_timer = ctx->profiler.scoped(ProfileStage::WithinRasterLayerSetup);
-		size_t pair_count = current_pairs.size();
-		if(pair_count == 0){
-			layer_setup_timer.stop();
-			break;
-		}
-		WithinLayerPlan plan = build_within_layer_plan(this, target, source_level, target_level, pair_count);
-		layer_setup_timer.stop();
+	while(!current_pairs.empty()){
+		WithinLayerPlan plan = build_within_layer_plan(this, target, source_level, target_level,
+			current_pairs.size(), ctx->profiler);
 
 		{
 			auto buffer_timer = ctx->profiler.scoped(ProfileStage::WithinRasterBuffer);
@@ -2660,12 +2604,12 @@ bool Farm::within(Farm *target, query_context *ctx, bool approximation)
 			next_pairs.reserve(plan.expected_pairs);
 		}
 
-		auto expand_distance_timer = ctx->profiler.scoped(ProfileStage::WithinRasterExpandDistance);
-		WithinExpandContext expand_ctx(plan, ctx, next_pairs);
-		bool found = expand_within_pairs(plan, expand_ctx, current_pairs);
-		expand_distance_timer.stop();
-		if(found){
-			return profile.finish(true);
+		{
+			auto expand_distance_timer = ctx->profiler.scoped(ProfileStage::WithinRasterExpandDistance);
+			WithinExpandContext expand_ctx(plan, ctx, next_pairs);
+			if(expand_within_pairs(plan, expand_ctx, current_pairs)){
+				return true;
+			}
 		}
 		current_pairs.swap(next_pairs);
 		if(!plan.source_next_layer && !plan.target_next_layer){
@@ -2673,14 +2617,12 @@ bool Farm::within(Farm *target, query_context *ctx, bool approximation)
 		}
 	}
 
-	if(!approximation){
-		profile.finish_phase(ProfileStage::WithinRefine);
-	}
+	profile.finish_phase(ProfileStage::WithinRefine);
 
 	vector<WithinCandidate> candidate_pairs;
 	build_within_refine_candidates(this, target, ctx, current_pairs, candidate_pairs);
 	if(approximation){
-		return profile.finish(approximate_within_candidates(candidate_pairs, ctx));
+		return approximate_within_candidates(candidate_pairs, ctx);
 	}
 
 	{
@@ -2689,5 +2631,5 @@ bool Farm::within(Farm *target, query_context *ctx, bool approximation)
 	}
 
 	vector<double> suffix_min_dist = build_within_suffix_min_dist(ctx, candidate_pairs);
-	return profile.finish(refine_within_candidates(this, target, ctx, candidate_pairs, suffix_min_dist));
+	return refine_within_candidates(this, target, ctx, candidate_pairs, suffix_min_dist);
 }

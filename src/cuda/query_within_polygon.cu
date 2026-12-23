@@ -68,102 +68,16 @@ __device__ __forceinline__ ExpansionMode get_expansion_mode(
         (static_cast<uint8_t>(expand_target) << 1));
 }
 
-__device__ __forceinline__ BoxDistRange *get_final_candidate_slot(
-    char *__restrict__ final_buffer, uint final_index)
-{
-    return reinterpret_cast<BoxDistRange *>(final_buffer + CUDA_SCRATCH_BUFFER_BYTES -
-        (static_cast<size_t>(final_index) + 1) * sizeof(BoxDistRange));
-}
-
-__device__ __forceinline__ void append_active_candidate(
-    ActiveRasterCandidate *__restrict__ active_buffer,
-    uint *__restrict__ active_size,
-    uint *__restrict__ final_size,
-    bool active_shares_final,
-    uint *__restrict__ overflow_flag,
-    const ActiveRasterCandidate &value)
-{
-    const uint index = atomicAdd(active_size, 1U);
-    const size_t active_bytes = (static_cast<size_t>(index) + 1) * sizeof(ActiveRasterCandidate);
-    const size_t final_bytes = active_shares_final
-        ? static_cast<size_t>(*final_size) * sizeof(BoxDistRange)
-        : 0;
-    if(active_bytes > CUDA_SCRATCH_BUFFER_BYTES ||
-       active_bytes + final_bytes > CUDA_SCRATCH_BUFFER_BYTES){
-        atomicExch(overflow_flag, 1U);
-        return;
-    }
-    active_buffer[index] = value;
-}
-
-__device__ __forceinline__ void append_final_candidate(
-    char *__restrict__ final_buffer,
-    uint *__restrict__ final_size,
-    uint *__restrict__ active_size,
-    bool active_output_shares_final,
-    uint input_shared_active_size,
-    uint *__restrict__ overflow_flag,
-    const BoxDistRange &value)
-{
-    const uint index = atomicAdd(final_size, 1U);
-    const size_t final_bytes = (static_cast<size_t>(index) + 1) * sizeof(BoxDistRange);
-    const size_t active_bytes = active_output_shares_final
-        ? static_cast<size_t>(*active_size) * sizeof(ActiveRasterCandidate)
-        : static_cast<size_t>(input_shared_active_size) * sizeof(ActiveRasterCandidate);
-    if(final_bytes > CUDA_SCRATCH_BUFFER_BYTES ||
-       active_bytes + final_bytes > CUDA_SCRATCH_BUFFER_BYTES){
-        atomicExch(overflow_flag, 1U);
-        return;
-    }
-    *get_final_candidate_slot(final_buffer, index) = value;
-}
-
 struct PixelDist
 {
     int sourcePixelId;
     int targetPixelId;
-    uint8_t pf;
+    float normalized_mean;
     int pairId;
     float apxDist;
     float minDist;
     float maxDist;
 };
-
-struct WithinApproximation
-{
-    float normalized_mean;
-    float approximate_distance;
-};
-
-__device__ __forceinline__ WithinApproximation calculate_within_approximation(
-    uint8_t pf, uint8_t bitwidth, float min_distance, float max_distance)
-{
-    const float category_count = static_cast<float>(status_category_count(bitwidth));
-    const float normalized_mean =
-        (1.0f - pf / category_count) * 0.55f;
-    const float approximate_distance = min_distance
-        + normalized_mean * (max_distance - min_distance);
-    return {normalized_mean, approximate_distance};
-}
-
-__device__ __forceinline__ uint8_t calculate_combined_fullness(
-    uint8_t source_fullness, double source_pixel_area,
-    uint8_t target_fullness, double target_pixel_area,
-    uint8_t bitwidth)
-{
-    const double source_low = gpu_decode_fullness(
-        source_fullness, source_pixel_area, bitwidth, true);
-    const double source_high = gpu_decode_fullness(
-        source_fullness, source_pixel_area, bitwidth, false);
-    const double target_low = gpu_decode_fullness(
-        target_fullness, target_pixel_area, bitwidth, true);
-    const double target_high = gpu_decode_fullness(
-        target_fullness, target_pixel_area, bitwidth, false);
-    const double source_approx = (source_low + source_high) * 0.5;
-    const double target_approx = (target_low + target_high) * 0.5;
-    return gpu_encode_fullness(source_approx, source_pixel_area,
-        target_approx, target_pixel_area, bitwidth);
-}
 
 struct PixelDistKeyDecomposer
 {
@@ -174,11 +88,10 @@ struct PixelDistKeyDecomposer
     }
 };
 
-static PixelDist *radix_sort_pixel_dist(PixelDist *input, uint size, uint pair_count,
+static PixelDist *radix_sort_pixel_dist(BatchMemory &memory, PixelDist *input, uint size, uint pair_count,
     int begin_bit = 0)
 {
-    PixelDist *sorted = nullptr;
-    CUDA_SAFE_CALL(cudaMalloc((void **)&sorted, size * sizeof(PixelDist)));
+    auto *sorted = memory.allocate<PixelDist>(size);
 
     uint max_pair_id = pair_count > 0 ? pair_count - 1 : 0;
     int pair_id_bits = 0;
@@ -200,8 +113,9 @@ static PixelDist *radix_sort_pixel_dist(PixelDist *input, uint size, uint pair_c
         keys, size, PixelDistKeyDecomposer(), begin_bit, end_bit));
 
     void *temp_storage = nullptr;
+    BatchMemory temp;
     if(temp_storage_bytes > 0){
-        CUDA_SAFE_CALL(cudaMalloc(&temp_storage, temp_storage_bytes));
+        temp_storage = temp.allocate<uint8_t>(temp_storage_bytes);
     }
     CUDA_SAFE_CALL(cub::DeviceRadixSort::SortKeys(temp_storage, temp_storage_bytes,
         keys, size, PixelDistKeyDecomposer(), begin_bit, end_bit));
@@ -210,15 +124,19 @@ static PixelDist *radix_sort_pixel_dist(PixelDist *input, uint size, uint pair_c
         CUDA_SAFE_CALL(cudaMemcpy(sorted, keys.Current(), size * sizeof(PixelDist),
             cudaMemcpyDeviceToDevice));
     }
-    if(temp_storage){
-        CUDA_SAFE_CALL(cudaFree(temp_storage));
-    }
     return sorted;
 }
 
 __global__ void kernel_init_distance(
     const pair<uint32_t, uint32_t> *__restrict__ pairs,
     const FarmOffset *__restrict__ farm_offset,
+    const RasterInfo *__restrict__ info,
+    const uint32_t *__restrict__ es_offset,
+    const EdgeSeq *__restrict__ edge_sequences,
+    const Point *__restrict__ vertices,
+    const uint32_t *__restrict__ gridline_offset,
+    const double *__restrict__ gridline_nodes,
+    bool exact,
     const RasterInfo *__restrict__ layer_info,
     const uint32_t *__restrict__ layer_offset,
     const uint8_t *__restrict__ status,
@@ -226,7 +144,7 @@ __global__ void kernel_init_distance(
     float *__restrict__ max_box_dist,
     ActiveRasterCandidate *__restrict__ buffer,
     uint *__restrict__ buffer_size,
-    uint *__restrict__ overflow_flag,
+    uint active_capacity,
     uint8_t bitwidth)
 {
     const int pair_id = blockIdx.x * blockDim.x + threadIdx.x;
@@ -235,6 +153,13 @@ __global__ void kernel_init_distance(
         const pair<uint32_t, uint32_t> pair = pairs[pair_id];
         const FarmOffset source = farm_offset[pair.first];
         const FarmOffset target = farm_offset[pair.second];
+        if (exact && (gpu_contain_point(pair.first, vertices[target.vertices_start],
+                farm_offset, info, status, es_offset, edge_sequences, vertices, gridline_offset, gridline_nodes, bitwidth) ||
+            gpu_contain_point(pair.second, vertices[source.vertices_start],
+                farm_offset, info, status, es_offset, edge_sequences, vertices, gridline_offset, gridline_nodes, bitwidth))) {
+            max_box_dist[pair_id] = 0.0f;
+            return;
+        }
         const uint s_level = farm_offset[pair.first + 1].layer_start - source.layer_start - 1;
         const uint t_level = farm_offset[pair.second + 1].layer_start - target.layer_start - 1;
         const ExpansionMode mode = get_expansion_mode(
@@ -250,11 +175,7 @@ __global__ void kernel_init_distance(
                 if(gpu_show_status(status, source.status_start, i, bitwidth, source_offset) == BORDER &&
                     gpu_show_status(status, target.status_start, j, bitwidth, target_offset) == BORDER){
                     uint idx = atomicAdd(buffer_size, 1);
-                    if((static_cast<size_t>(idx) + 1) * sizeof(ActiveRasterCandidate) >
-                       CUDA_SCRATCH_BUFFER_BYTES){
-                        atomicExch(overflow_flag, 1U);
-                        continue;
-                    }
+                    if(idx >= active_capacity) return;
                     buffer[idx] = {i, j, pair_id, 0, 0, mode, 0};
                 }
             }
@@ -276,11 +197,10 @@ __global__ void iterative_filtering_step(const ActiveRasterCandidate *__restrict
     uint size,
     ActiveRasterCandidate *__restrict__ active_buffer,
     uint *__restrict__ active_size,
-    char *__restrict__ final_buffer,
+    BoxDistRange *__restrict__ final_buffer,
     uint *__restrict__ final_size,
-    bool active_shares_final,
-    uint input_shared_active_size,
-    uint *__restrict__ overflow_flag,
+    uint active_capacity,
+    uint final_capacity,
     const float *__restrict__ degree_per_kilometer_latitude,
     const float *__restrict__ degree_per_kilometer_longitude_arr,
     uint8_t bitwidth,
@@ -306,76 +226,43 @@ __global__ void iterative_filtering_step(const ActiveRasterCandidate *__restrict
         uint t_level = farm_offset[pair.second + 1].layer_start - target.layer_start - 1;
 
         int source_start_x, source_start_y, source_end_x, source_end_y, target_start_x, target_start_y, target_end_x, target_end_y;
-        uint32_t source_offset, target_offset;
-        float s_origin_x, s_origin_y, t_origin_x, t_origin_y;
-        float s_step_x, s_step_y, t_step_x, t_step_y;
-        int s_dimx, s_dimy, t_dimx, t_dimy;
-
         const bool expand_source = current.mode == ExpansionMode::SourceOnly ||
             current.mode == ExpansionMode::Both;
         const bool expand_target = current.mode == ExpansionMode::TargetOnly ||
             current.mode == ExpansionMode::Both;
 
+        const int source_parent_dimx = layer_info[source.layer_start + s_cur_level].dimx;
+        s_cur_level += expand_source;
+        const RasterInfo &source_info = layer_info[source.layer_start + s_cur_level];
+        const uint32_t source_offset = layer_offset[source.layer_start + s_cur_level];
+        const int s_dimx = source_info.dimx;
         if(expand_source){
-            int source_parent_dimx = (layer_info + source.layer_start)[s_cur_level].dimx;
             int source_parent_y = source_pixel_id / source_parent_dimx;
             int source_parent_x = source_pixel_id - source_parent_y * source_parent_dimx;
-            s_cur_level ++;
-
-            source_offset = (layer_offset + source.layer_start)[s_cur_level];
-            const RasterInfo &source_info = (layer_info + source.layer_start)[s_cur_level];
-            s_origin_x = static_cast<float>(source_info.mbr.low[0]);
-            s_origin_y = static_cast<float>(source_info.mbr.low[1]);
-            s_step_x = static_cast<float>(source_info.step_x);
-            s_step_y = static_cast<float>(source_info.step_y);
-            s_dimx = (layer_info + source.layer_start)[s_cur_level].dimx, s_dimy = (layer_info + source.layer_start)[s_cur_level].dimy;
-
             source_start_x = source_parent_x * 2;
             source_start_y = source_parent_y * 2;
             source_end_x = min(source_start_x + 1, s_dimx - 1);
-            source_end_y = min(source_start_y + 1, s_dimy - 1);
+            source_end_y = min(source_start_y + 1, source_info.dimy - 1);
         }else{
-            source_offset = (layer_offset + source.layer_start)[s_cur_level];
-            const RasterInfo &source_info = (layer_info + source.layer_start)[s_cur_level];
-            s_origin_x = static_cast<float>(source_info.mbr.low[0]);
-            s_origin_y = static_cast<float>(source_info.mbr.low[1]);
-            s_step_x = static_cast<float>(source_info.step_x);
-            s_step_y = static_cast<float>(source_info.step_y);
-            s_dimx = (layer_info + source.layer_start)[s_cur_level].dimx, s_dimy = (layer_info + source.layer_start)[s_cur_level].dimy;
-
             source_start_y = source_pixel_id / s_dimx;
             source_start_x = source_pixel_id - source_start_y * s_dimx;
             source_end_x = source_start_x;
             source_end_y = source_start_y;
         }
 
+        const int target_parent_dimx = layer_info[target.layer_start + t_cur_level].dimx;
+        t_cur_level += expand_target;
+        const RasterInfo &target_info = layer_info[target.layer_start + t_cur_level];
+        const uint32_t target_offset = layer_offset[target.layer_start + t_cur_level];
+        const int t_dimx = target_info.dimx;
         if(expand_target){
-            int target_parent_dimx = (layer_info + target.layer_start)[t_cur_level].dimx;
             int target_parent_y = target_pixel_id / target_parent_dimx;
             int target_parent_x = target_pixel_id - target_parent_y * target_parent_dimx;
-            t_cur_level ++;
-
-            target_offset = (layer_offset + target.layer_start)[t_cur_level];
-            const RasterInfo &target_info = (layer_info + target.layer_start)[t_cur_level];
-            t_origin_x = static_cast<float>(target_info.mbr.low[0]);
-            t_origin_y = static_cast<float>(target_info.mbr.low[1]);
-            t_step_x = static_cast<float>(target_info.step_x);
-            t_step_y = static_cast<float>(target_info.step_y);
-            t_dimx = (layer_info + target.layer_start)[t_cur_level].dimx, t_dimy = (layer_info + target.layer_start)[t_cur_level].dimy;
-
             target_start_x = target_parent_x * 2;
             target_start_y = target_parent_y * 2;
             target_end_x = min(target_start_x + 1, t_dimx - 1);
-            target_end_y = min(target_start_y + 1, t_dimy - 1);
+            target_end_y = min(target_start_y + 1, target_info.dimy - 1);
         }else{
-            target_offset = (layer_offset + target.layer_start)[t_cur_level];
-            const RasterInfo &target_info = (layer_info + target.layer_start)[t_cur_level];
-            t_origin_x = static_cast<float>(target_info.mbr.low[0]);
-            t_origin_y = static_cast<float>(target_info.mbr.low[1]);
-            t_step_x = static_cast<float>(target_info.step_x);
-            t_step_y = static_cast<float>(target_info.step_y);
-            t_dimx = (layer_info + target.layer_start)[t_cur_level].dimx, t_dimy = (layer_info + target.layer_start)[t_cur_level].dimy;
-
             target_start_y = target_pixel_id / t_dimx;
             target_start_x = target_pixel_id - target_start_y * t_dimx;
             target_end_x = target_start_x;
@@ -395,10 +282,7 @@ __global__ void iterative_filtering_step(const ActiveRasterCandidate *__restrict
                 int id1 = gpu_get_id(x1, y1, s_dimx);
                 if(gpu_show_status(status, source.status_start, id1, bitwidth, source_offset) != BORDER) continue;
 
-                const FloatBox box1 = make_float_pixel_box(x1, y1, s_origin_x, s_origin_y, s_step_x, s_step_y);
-                const float longitude_factor = gpu_degree_per_kilometer_longitude(
-                    box1.low_y, degree_per_kilometer_longitude_arr);
-                const float inv_longitude = 1.0f / longitude_factor;
+                const FloatBox box1 = make_float_pixel_box(x1, y1, source_info);
                 for (int x2 = target_start_x; x2 <= target_end_x; x2++)
                 {
                     for (int y2 = target_start_y; y2 <= target_end_y; y2++)
@@ -406,14 +290,19 @@ __global__ void iterative_filtering_step(const ActiveRasterCandidate *__restrict
                         int id2 = gpu_get_id(x2, y2, t_dimx);
                         if (gpu_show_status(status, target.status_start, id2, bitwidth, target_offset) == BORDER)
                         {  
-                            const FloatBox box2 = make_float_pixel_box(x2, y2,
-                                t_origin_x, t_origin_y, t_step_x, t_step_y);
+                            const FloatBox box2 = make_float_pixel_box(x2, y2, target_info);
+                            const float low_y = fminf(box1.low_y, box2.low_y);
+                            const float high_y = fmaxf(box1.high_y, box2.high_y);
+                            const float min_scale = 1.0f / gpu_degree_per_kilometer_longitude(
+                                fmaxf(-low_y, high_y), degree_per_kilometer_longitude_arr);
                             const float min_distance_sq = float_box_min_distance_sq(
-                                box1, box2, inv_latitude, inv_longitude);
+                                box1, box2, inv_latitude, min_scale);
                             if(min_distance_sq > within_distance_sq) continue;
 
+                            const float max_scale = 1.0f / gpu_degree_per_kilometer_longitude(
+                                fmaxf(0.0f, fmaxf(low_y, -high_y)), degree_per_kilometer_longitude_arr);
                             const float max_distance_sq = float_box_max_distance_sq(
-                                box1, box2, inv_latitude, inv_longitude);
+                                box1, box2, inv_latitude, max_scale);
                             if(max_distance_sq <= within_distance_sq){
                                 atomicMinFloat(max_box_dist + pair_id, -1.0f);
                                 return;
@@ -421,13 +310,13 @@ __global__ void iterative_filtering_step(const ActiveRasterCandidate *__restrict
 
                             const float max_distance = sqrtf(max_distance_sq);
                             if(final_level){
-                                append_final_candidate(final_buffer, final_size, active_size,
-                                    active_shares_final, input_shared_active_size, overflow_flag,
-                                    {id1, id2, pair_id, sqrtf(min_distance_sq), max_distance});
+                                uint idx = atomicAdd(final_size, 1U);
+                                if(idx >= final_capacity) return;
+                                final_buffer[idx] = {id1, id2, pair_id, sqrtf(min_distance_sq), max_distance};
                             }else{
-                                append_active_candidate(active_buffer, active_size, final_size,
-                                    active_shares_final, overflow_flag,
-                                    {id1, id2, pair_id, s_cur_level, t_cur_level, next_mode, 0});
+                                uint idx = atomicAdd(active_size, 1U);
+                                if(idx >= active_capacity) return;
+                                active_buffer[idx] = {id1, id2, pair_id, s_cur_level, t_cur_level, next_mode, 0};
                             }
                             min_surviving_max_distance = fminf(min_surviving_max_distance, max_distance);
                         }
@@ -468,36 +357,12 @@ __global__ void calculate_apxDist(const BoxDistRange *__restrict__ bufferinput,
             status, target.status_start, pb, bitwidth);
         double pa_pixelArea = info[src_idx].step_x * info[src_idx].step_y;
         double pb_pixelArea = info[tar_idx].step_x * info[tar_idx].step_y;
-        uint8_t pf = calculate_combined_fullness(
+        const float mean = within_pair_mean(
             pa_fullness, pa_pixelArea, pb_fullness, pb_pixelArea, bitwidth);
-        const WithinApproximation approximation = calculate_within_approximation(
-            pf, bitwidth, bufferinput[bufferId].minDist, bufferinput[bufferId].maxDist);
-
-        bufferoutput[bufferId] = {pa, pb, pf, pair_id, approximation.approximate_distance,
-            bufferinput[bufferId].minDist, bufferinput[bufferId].maxDist};
+        const float low = bufferinput[bufferId].minDist;
+        const float high = bufferinput[bufferId].maxDist;
+        bufferoutput[bufferId] = {pa, pb, mean, pair_id, low + mean * (high - low), low, high};
     }
-}
-
-__device__ __forceinline__ float calculate_within_probability(
-    float apx_distance, float min_distance, float max_distance,
-    float distance_threshold)
-{
-    if(distance_threshold < min_distance) return 0.0f;
-    if(distance_threshold >= max_distance) return 1.0f;
-
-    float span = max_distance - min_distance;
-    if(span <= 0.0f) return distance_threshold >= min_distance ? 1.0f : 0.0f;
-
-    float ratio = (distance_threshold - min_distance) / span;
-    float mean = (apx_distance - min_distance) / span;
-    ratio = fminf(1.0f, fmaxf(0.0f, ratio));
-    mean = fminf(1.0f, fmaxf(0.0f, mean));
-
-    float stddev = 0.3f * mean;
-    if(stddev <= 0.0f) return ratio >= mean ? 1.0f : 0.0f;
-
-    float probability = 0.5f * (1.0f + erff((ratio - mean) / (stddev * sqrtf(2.0f))));
-    return fminf(1.0f, fmaxf(0.0f, probability));
 }
 
 __global__ void kernel_accumulate_approximate_within(
@@ -526,13 +391,11 @@ __global__ void kernel_accumulate_approximate_within(
         status, target.status_start, candidate.targetPixelId, bitwidth);
     const double source_pixel_area = info[pair.first].step_x * info[pair.first].step_y;
     const double target_pixel_area = info[pair.second].step_x * info[pair.second].step_y;
-    const uint8_t pf = calculate_combined_fullness(
+    const float mean = within_pair_mean(
         source_fullness, source_pixel_area,
         target_fullness, target_pixel_area, bitwidth);
-    const WithinApproximation approximation = calculate_within_approximation(
-        pf, bitwidth, candidate.minDist, candidate.maxDist);
     const float probability = calculate_within_probability(
-        approximation.approximate_distance, candidate.minDist, candidate.maxDist, within_distance);
+        mean, candidate.minDist, candidate.maxDist, within_distance);
 
     if(probability >= 1.0f){
         res[pair_id] = true;
@@ -601,7 +464,7 @@ __global__ void kernel_merge(PixelDist *pixpairs, int *pixelpairidx,
         }
 
         int i = start;
-        float delta = 0.01;
+        constexpr float delta = 0.05f;
         uint step = max(1, static_cast<int>(delta * num_pix_pairs));
 
         while(i < end){
@@ -621,7 +484,7 @@ __global__ void kernel_merge(PixelDist *pixpairs, int *pixelpairidx,
 
             for(int j = i; j < end_idx; j ++){
                 const float probability = calculate_within_probability(
-                    pixpairs[j].apxDist, pixpairs[j].minDist, pixpairs[j].maxDist, d_r);
+                    pixpairs[j].normalized_mean, pixpairs[j].minDist, pixpairs[j].maxDist, d_r);
                 if(probability >= 1.0f){
                     pixelpairidx[tid] = end_idx;
                     return;
@@ -640,7 +503,7 @@ __global__ void kernel_merge(PixelDist *pixpairs, int *pixelpairidx,
     }
 }
 
-__global__ void kernel_unroll_within_polygon(PixPair *pixpairs, pair<uint32_t, uint32_t> *pairs, FarmOffset *farm_offset, uint32_t *es_offset, EdgeSeq *edge_sequences, uint* size, Task *tasks, uint *task_size, uint unroll_size)
+__global__ void kernel_unroll_within_polygon(PixPair *pixpairs, pair<uint32_t, uint32_t> *pairs, FarmOffset *farm_offset, uint32_t *es_offset, EdgeSeq *edge_sequences, uint* size, Task *tasks, TaskCount *task_size, uint unroll_size, uint task_capacity)
 {
     const int bufferId = blockIdx.x * blockDim.x + threadIdx.x;
     if (bufferId < *size)
@@ -661,14 +524,15 @@ __global__ void kernel_unroll_within_polygon(PixPair *pixpairs, pair<uint32_t, u
             EdgeSeq r = (edge_sequences + source.edge_sequences_start)[(es_offset + source.offset_start)[p] + i];
             if(r.length == 0) continue;
             uint source_segments = r.length;
-            uint source_chunks = (source_segments + unroll_size - 1) / unroll_size;
+            uint source_chunks = (source_segments - 1) / unroll_size + 1;
             for (int j = 0; j < t_num_sequence; ++j)
             {
                 EdgeSeq r2 = (edge_sequences + target.edge_sequences_start)[(es_offset + target.offset_start)[p2] + j];
                 if(r2.length == 0) continue;
                 uint target_segments = r2.length;
-                uint target_chunks = (target_segments + unroll_size - 1) / unroll_size;
-                uint task_base = atomicAdd(task_size, source_chunks * target_chunks);
+                uint target_chunks = (target_segments - 1) / unroll_size + 1;
+                uint task_base = reserve_tasks(task_size, task_capacity, source_chunks, target_chunks);
+                if(task_base == task_capacity) return;
                 uint source_chunk = 0;
                 for (uint s = 0; s < source_segments; s += unroll_size, source_chunk ++)
                 {
@@ -689,10 +553,10 @@ __global__ void kernel_unroll_within_polygon(PixPair *pixpairs, pair<uint32_t, u
 }
 
 
-__global__ void kernel_refine_within_polygon(Task *tasks, Point *vertices, uint *size, float *max_box_dist, float *degree_per_kilometer_latitude, float *degree_per_kilometer_longitude_arr, float within_distance)
+__global__ void kernel_refine_within_polygon(Task *tasks, Point *vertices, uint size, float *max_box_dist, float *degree_per_kilometer_latitude, float *degree_per_kilometer_longitude_arr, float within_distance)
 {
     const int taskId = blockIdx.x * blockDim.x + threadIdx.x;
-    if (taskId < *size)
+    if (taskId < size)
     {
         uint s1 = tasks[taskId].s_start;
         uint s2 = tasks[taskId].t_start;
@@ -723,41 +587,44 @@ __global__ void statistic_result_polygon(float *max_box_dist, uint size, uint *r
     }
 }
 
-void cuda_within_polygon(query_context *gctx)
+static void within_batch(query_context *gctx, GpuPair *pairs, size_t, size_t batch_size)
 {
-    size_t batch_size = gctx->index_end - gctx->index;
+    NvtxRange batch("FARM.within");
+    NvtxRange stage("within.setup");
+    BatchMemory memory;
+    // The second queue holds active candidates at the front and final ones
+    // in a disjoint half. No thread needs to read the other queue's counter.
+    const size_t half_bytes = gctx->scratch_bytes / 2;
+    const uint active_capacity = half_bytes / sizeof(ActiveRasterCandidate);
+    const uint final_capacity = half_bytes / sizeof(BoxDistRange);
+    static_assert(sizeof(PixelDist) <= 2 * sizeof(BoxDistRange), "scores must fit in the first buffer");
+    static_assert(sizeof(PixPair) <= sizeof(PixelDist), "merged candidates must fit");
+    const uint task_capacity = gctx->scratch_bytes / sizeof(Task);
 	uint h_bufferinput_size = 0, h_bufferoutput_size = 0;
 	CUDA_SAFE_CALL(cudaMemset(gctx->d_bufferinput_size, 0, sizeof(uint)));
 	CUDA_SAFE_CALL(cudaMemset(gctx->d_bufferoutput_size, 0, sizeof(uint)));
 	CUDA_SAFE_CALL(cudaMemset(gctx->d_result, 0, sizeof(uint)));
 
-    float *d_max_box_dist = nullptr;
-    CUDA_SAFE_CALL(cudaMalloc((void **)&d_max_box_dist, batch_size * sizeof(float)));
-    uint *d_final_size = nullptr;
-    uint *d_overflow_flag = nullptr;
-    CUDA_SAFE_CALL(cudaMalloc((void **)&d_final_size, sizeof(uint)));
-    CUDA_SAFE_CALL(cudaMalloc((void **)&d_overflow_flag, sizeof(uint)));
+    auto *d_max_box_dist = memory.allocate<float>(batch_size);
+    auto *d_final_size = memory.allocate<uint>(1);
     CUDA_SAFE_CALL(cudaMemset(d_final_size, 0, sizeof(uint)));
-    CUDA_SAFE_CALL(cudaMemset(d_overflow_flag, 0, sizeof(uint)));
 
     const int block_size = BLOCK_SIZE;
     const float within_distance = static_cast<float>(gctx->within_distance);
     int grid_size = (batch_size + block_size - 1) / block_size;
 
-    kernel_init_distance<<<grid_size, block_size>>>(gctx->d_candidate_pairs + gctx->index,
-        gctx->d_farm_offset, gctx->d_layer_info, gctx->d_layer_offset, gctx->d_status,
+    stage.next("within.init");
+    kernel_init_distance<<<grid_size, block_size>>>(pairs,
+        gctx->d_farm_offset, gctx->d_info, gctx->d_offset, gctx->d_edge_sequences, gctx->d_vertices,
+        gctx->d_gridline_offset, gctx->d_gridline_nodes, !gctx->use_approximation,
+        gctx->d_layer_info, gctx->d_layer_offset, gctx->d_status,
         batch_size, d_max_box_dist, (ActiveRasterCandidate *)gctx->d_BufferInput,
-        gctx->d_bufferinput_size, d_overflow_flag,
+        gctx->d_bufferinput_size, active_capacity,
         static_cast<uint8_t>(gctx->bitwidth));
     check_execution("kernel_init");
 
     CUDA_SAFE_CALL(cudaMemcpy(&h_bufferinput_size, gctx->d_bufferinput_size, sizeof(uint), cudaMemcpyDeviceToHost));
-    uint h_overflow_flag = 0;
-    CUDA_SAFE_CALL(cudaMemcpy(&h_overflow_flag, d_overflow_flag, sizeof(uint), cudaMemcpyDeviceToHost));
-    if(h_overflow_flag){
-        fprintf(stderr, "GPU within raster active queue exceeded scratch buffer capacity\n");
-        exit(EXIT_FAILURE);
-    }
+    if(h_bufferinput_size > active_capacity) throw ScratchOverflow{"within initial candidates"};
 
     ActiveRasterCandidate *active_input =
         reinterpret_cast<ActiveRasterCandidate *>(gctx->d_BufferInput);
@@ -765,23 +632,17 @@ void cuda_within_polygon(query_context *gctx)
         reinterpret_cast<ActiveRasterCandidate *>(gctx->d_BufferOutput);
     uint *active_input_size = gctx->d_bufferinput_size;
     uint *active_output_size = gctx->d_bufferoutput_size;
-    char *final_buffer = reinterpret_cast<char *>(gctx->d_BufferOutput);
+    auto *final_candidates = reinterpret_cast<BoxDistRange *>(gctx->d_BufferOutput + half_bytes);
     uint h_final_size = 0;
 
+    stage.next("within.filter");
     while(h_bufferinput_size > 0){
         grid_size = (h_bufferinput_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
-        const bool active_output_shares_final =
-            reinterpret_cast<char *>(active_output) == final_buffer;
-        const bool active_input_shares_final =
-            reinterpret_cast<char *>(active_input) == final_buffer;
-
         iterative_filtering_step<<<grid_size, block_size>>>(active_input,
-            gctx->d_candidate_pairs + gctx->index, gctx->d_farm_offset, gctx->d_layer_info,
+            pairs, gctx->d_farm_offset, gctx->d_layer_info,
             gctx->d_layer_offset, gctx->d_status, d_max_box_dist, h_bufferinput_size,
-            active_output, active_output_size, final_buffer, d_final_size,
-            active_output_shares_final,
-            active_input_shares_final ? h_bufferinput_size : 0,
-            d_overflow_flag,
+            active_output, active_output_size, final_candidates, d_final_size,
+            active_capacity, final_capacity,
             gctx->d_degree_degree_per_kilometer_latitude,
             gctx->d_degree_per_kilometer_longitude_arr,
             static_cast<uint8_t>(gctx->bitwidth),
@@ -790,10 +651,8 @@ void cuda_within_polygon(query_context *gctx)
 
         CUDA_SAFE_CALL(cudaMemcpy(&h_bufferoutput_size, active_output_size, sizeof(uint), cudaMemcpyDeviceToHost));
         CUDA_SAFE_CALL(cudaMemcpy(&h_final_size, d_final_size, sizeof(uint), cudaMemcpyDeviceToHost));
-        CUDA_SAFE_CALL(cudaMemcpy(&h_overflow_flag, d_overflow_flag, sizeof(uint), cudaMemcpyDeviceToHost));
-        if(h_overflow_flag){
-            fprintf(stderr, "GPU within raster active/final queues exceeded scratch buffer capacity\n");
-            exit(EXIT_FAILURE);
+        if(h_bufferoutput_size > active_capacity || h_final_size > final_capacity){
+            throw ScratchOverflow{"within raster candidates"};
         }
 
         std::swap(active_input, active_output);
@@ -802,30 +661,23 @@ void cuda_within_polygon(query_context *gctx)
         CUDA_SAFE_CALL(cudaMemset(active_output_size, 0, sizeof(uint)));
     }
 
-    BoxDistRange *final_candidates = reinterpret_cast<BoxDistRange *>(
-        final_buffer + CUDA_SCRATCH_BUFFER_BYTES -
-        static_cast<size_t>(h_final_size) * sizeof(BoxDistRange));
     h_bufferinput_size = h_final_size;
-    CUDA_SAFE_CALL(cudaFree(d_final_size));
-    CUDA_SAFE_CALL(cudaFree(d_overflow_flag));
 
     if(gctx->use_approximation){
-        bool *d_res = nullptr;
-        CUDA_SAFE_CALL(cudaMalloc((void **)&d_res, batch_size * sizeof(bool)));
+        stage.next("within.approximate");
+        auto *d_res = memory.allocate<bool>(batch_size);
         CUDA_SAFE_CALL(cudaMemset(d_res, 0, batch_size * sizeof(bool)));
 
         if(h_bufferinput_size > 0){
-            float *d_scores = nullptr;
-            uint *d_candidate_counts = nullptr;
-            CUDA_SAFE_CALL(cudaMalloc((void **)&d_scores, batch_size * sizeof(float)));
-            CUDA_SAFE_CALL(cudaMalloc((void **)&d_candidate_counts, batch_size * sizeof(uint)));
+            auto *d_scores = memory.allocate<float>(batch_size);
+            auto *d_candidate_counts = memory.allocate<uint>(batch_size);
             CUDA_SAFE_CALL(cudaMemset(d_scores, 0, batch_size * sizeof(float)));
             CUDA_SAFE_CALL(cudaMemset(d_candidate_counts, 0, batch_size * sizeof(uint)));
 
             grid_size = (h_bufferinput_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
             kernel_accumulate_approximate_within<<<grid_size, block_size>>>(
                 final_candidates,
-                gctx->d_candidate_pairs + gctx->index,
+                pairs,
                 gctx->d_farm_offset,
                 gctx->d_info,
                 gctx->d_status,
@@ -845,29 +697,26 @@ void cuda_within_polygon(query_context *gctx)
             kernel_finalize_approximate_within<<<grid_size, block_size>>>(
                 d_scores, d_candidate_counts, batch_size, d_res, required_score);
             check_execution("kernel_finalize_approximate_within");
-
-            CUDA_SAFE_CALL(cudaFree(d_scores));
-            CUDA_SAFE_CALL(cudaFree(d_candidate_counts));
         }
 
         grid_size = (batch_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        stage.next("within.result");
         statistic_result_a<<<grid_size, block_size>>>(d_res, d_max_box_dist, batch_size, gctx->d_result, within_distance);
         check_execution("statistic_result_a");
 
         uint h_result;
         CUDA_SAFE_CALL(cudaMemcpy(&h_result, gctx->d_result, sizeof(uint), cudaMemcpyDeviceToHost));
         gctx->found += h_result;
-        
-        CUDA_SAFE_CALL(cudaFree(d_res));
    
     }else{
       if(h_bufferinput_size > 0){
         CUDA_SAFE_CALL(cudaMemset(gctx->d_bufferinput_size, 0, sizeof(uint)));
         CUDA_SAFE_CALL(cudaMemset(gctx->d_bufferoutput_size, 0, sizeof(uint)));
         grid_size = (h_bufferinput_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
+        stage.next("within.score");
         calculate_apxDist<<<grid_size, block_size>>>(
             final_candidates,
-            gctx->d_candidate_pairs + gctx->index,
+            pairs,
             gctx->d_farm_offset,
             gctx->d_info,
             gctx->d_status,
@@ -876,7 +725,8 @@ void cuda_within_polygon(query_context *gctx)
             static_cast<uint8_t>(gctx->bitwidth));
         check_execution("calculate_apxDist");
 
-        PixelDist* d_pixpairs = radix_sort_pixel_dist(
+        stage.next("within.sort");
+        PixelDist* d_pixpairs = radix_sort_pixel_dist(memory,
             (PixelDist*)gctx->d_BufferInput, h_bufferinput_size,
             static_cast<uint>(batch_size));
         thrust::device_ptr<PixelDist> begin = thrust::device_pointer_cast(d_pixpairs);
@@ -914,48 +764,50 @@ void cuda_within_polygon(query_context *gctx)
         thrust::device_vector<int>().swap(pair_ids);
         thrust::device_vector<int>().swap(d_flags);
 
-        int *d_end_ptr = nullptr; 
-        CUDA_SAFE_CALL(cudaMalloc((void **)&d_end_ptr, (num_groups + 1) * sizeof(int)));
+        auto *d_end_ptr = memory.allocate<int>(num_groups + 1);
         CUDA_SAFE_CALL(cudaMemcpy(d_end_ptr, d_start_ptr, (num_groups + 1) * sizeof(int), cudaMemcpyDeviceToDevice));
 
-        float *d_suffix_min = nullptr;
-        CUDA_SAFE_CALL(cudaMalloc((void **)&d_suffix_min, h_bufferinput_size * sizeof(float)));
+        auto *d_suffix_min = memory.allocate<float>(h_bufferinput_size);
 
         grid_size = (num_groups + BLOCK_SIZE - 1) / BLOCK_SIZE;
         preprocess_suffixmin<<<grid_size, block_size>>>(d_pixpairs, d_start_ptr, num_groups, d_suffix_min);
         check_execution("preprocess_suffixmin"); 
 
+        stage.next("within.refine");
+        auto *d_tasks = memory.allocate<TaskCount>(1);
         while(true){
             grid_size = (num_groups + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            CUDA_SAFE_CALL(cudaMemset(gctx->d_bufferinput_size, 0, sizeof(uint)));
             kernel_merge<<<grid_size, block_size>>>(d_pixpairs, d_start_ptr,
                 d_end_ptr, d_suffix_min, num_groups,
-                (PixPair *)gctx->d_BufferOutput, gctx->d_bufferoutput_size,
+                (PixPair *)gctx->d_BufferInput, gctx->d_bufferinput_size,
                 d_max_box_dist, gctx->merge_threshold);
-            check_execution("kernel_merge"); 
+            check_execution("kernel_merge");
+            CUDA_SAFE_CALL(cudaMemcpy(&h_bufferinput_size, gctx->d_bufferinput_size, sizeof(uint), cudaMemcpyDeviceToHost));
+            if(h_bufferinput_size == 0) break;
 
-            CUDA_SAFE_CALL(cudaMemcpy(&h_bufferoutput_size, gctx->d_bufferoutput_size, sizeof(uint), cudaMemcpyDeviceToHost));
-            if(h_bufferoutput_size == 0) break;
-
-            CUDA_SWAP_BUFFER();
-
+            CUDA_SAFE_CALL(cudaMemset(d_tasks, 0, sizeof(TaskCount)));
             grid_size = (h_bufferinput_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
-            kernel_unroll_within_polygon<<<grid_size, block_size>>>((PixPair *)gctx->d_BufferInput, gctx->d_candidate_pairs + gctx->index, gctx->d_farm_offset, gctx->d_offset, gctx->d_edge_sequences, gctx->d_bufferinput_size, (Task *)gctx->d_BufferOutput, gctx->d_bufferoutput_size, static_cast<uint>(gctx->unroll_size));
+            kernel_unroll_within_polygon<<<grid_size, block_size>>>(
+                (PixPair *)gctx->d_BufferInput, pairs, gctx->d_farm_offset, gctx->d_offset,
+                gctx->d_edge_sequences, gctx->d_bufferinput_size, (Task *)gctx->d_BufferOutput,
+                d_tasks, static_cast<uint>(gctx->unroll_size), task_capacity);
             check_execution("kernel_unroll_within_polygon");
-    
-            CUDA_SWAP_BUFFER();
 
-            grid_size = (h_bufferinput_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
-            kernel_refine_within_polygon<<<grid_size, block_size>>>((Task *)gctx->d_BufferInput, gctx->d_vertices, gctx->d_bufferinput_size, d_max_box_dist, gctx->d_degree_degree_per_kilometer_latitude, gctx->d_degree_per_kilometer_longitude_arr, within_distance);
+            const uint count = read_task_count(d_tasks, task_capacity);
+            if(count == 0) continue;
+            grid_size = (count + BLOCK_SIZE - 1) / BLOCK_SIZE;
+            kernel_refine_within_polygon<<<grid_size, block_size>>>(
+                (Task *)gctx->d_BufferOutput, gctx->d_vertices, count, d_max_box_dist,
+                gctx->d_degree_degree_per_kilometer_latitude, gctx->d_degree_per_kilometer_longitude_arr,
+                within_distance);
             check_execution("kernel_refine_within_polygon");
         }
-
-        CUDA_SAFE_CALL(cudaFree(d_end_ptr));
-        CUDA_SAFE_CALL(cudaFree(d_suffix_min));
-        CUDA_SAFE_CALL(cudaFree(d_pixpairs));
       }
 
         grid_size = (batch_size + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
+        stage.next("within.result");
         statistic_result_polygon<<<grid_size, block_size>>>(
             d_max_box_dist, batch_size, gctx->d_result, within_distance);
         check_execution("statistic_result");
@@ -965,6 +817,11 @@ void cuda_within_polygon(query_context *gctx)
         gctx->found += h_result;
 
     }
-    CUDA_SAFE_CALL(cudaFree(d_max_box_dist));
     return;
+}
+
+
+void cuda_within_polygon(query_context *gctx)
+{
+    run_gpu_batches(gctx, within_batch);
 }

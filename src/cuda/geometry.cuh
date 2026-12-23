@@ -23,6 +23,26 @@ struct Task
     int pair_id = 0;
 };
 
+using TaskCount = unsigned long long;
+
+// One reservation per sequence pair. An oversized product only needs to
+// signal overflow. The producer exits on its first failed reservation.
+__device__ __forceinline__ uint reserve_tasks(TaskCount *size, uint capacity,
+                                             uint source_chunks, uint target_chunks)
+{
+    const TaskCount count = min(TaskCount(source_chunks) * target_chunks, TaskCount(capacity) + 1);
+    const TaskCount begin = atomicAdd(size, count);
+    return begin + count <= capacity ? uint(begin) : capacity;
+}
+
+inline uint read_task_count(TaskCount *device_count, uint capacity)
+{
+    TaskCount count;
+    CUDA_SAFE_CALL(cudaMemcpy(&count, device_count, sizeof(count), cudaMemcpyDeviceToHost));
+    if(count > capacity) throw ScratchOverflow{"expanded tasks"};
+    return static_cast<uint>(count);
+}
+
 __device__ __forceinline__ float atomicMinFloat(float* address, float val) {
     int* address_as_int = (int*)address;
     int old = *address_as_int;
@@ -114,12 +134,14 @@ struct FloatBox
     float high_y;
 };
 
-__device__ __forceinline__ FloatBox make_float_pixel_box(
-    int x, int y, float origin_x, float origin_y, float step_x, float step_y)
+__device__ __forceinline__ FloatBox make_float_pixel_box(int x, int y, const RasterInfo &info)
 {
-    const float low_x = fmaf(static_cast<float>(x), step_x, origin_x);
-    const float low_y = fmaf(static_cast<float>(y), step_y, origin_y);
-    return {low_x, low_y, low_x + step_x, low_y + step_y};
+    // Round outwards only after computing both bounds. Shrinking a cell can
+    // discard a pair whose true distance equals the inclusive threshold.
+    const box bounds = gpu_get_pixel_box(x, y, info.mbr.low[0], info.mbr.low[1],
+        info.step_x, info.step_y);
+    return {__double2float_rd(bounds.low[0]), __double2float_rd(bounds.low[1]),
+            __double2float_ru(bounds.high[0]), __double2float_ru(bounds.high[1])};
 }
 
 __device__ __forceinline__ float float_box_min_distance_sq(
@@ -140,6 +162,77 @@ __device__ __forceinline__ float float_box_max_distance_sq(
     return fmaf(dx, dx, dy * dy);
 }
 
+__device__ __forceinline__ bool gpu_box_contains_point(const box& bx, const Point& p)
+{
+    return p.x >= bx.low[0] && p.x <= bx.high[0] &&
+           p.y >= bx.low[1] && p.y <= bx.high[1];
+}
+
+__device__ inline bool gpu_contain_point(
+    uint32_t poly_idx,
+    Point p,
+    const FarmOffset* __restrict__ farm_offset,
+    const RasterInfo* __restrict__ info,
+    const uint8_t* __restrict__ status,
+    const uint32_t* __restrict__ es_offset,
+    const EdgeSeq* __restrict__ edge_sequences,
+    const Point* __restrict__ vertices,
+    const uint32_t* __restrict__ gridline_offset,
+    const double* __restrict__ gridline_nodes,
+    uint8_t bitwidth)
+{
+    const RasterInfo raster = info[poly_idx];
+    if (!gpu_box_contains_point(raster.mbr, p)) {
+        return false;
+    }
+
+    const FarmOffset offset = farm_offset[poly_idx];
+    const int xoff = gpu_get_offset_x(raster.mbr.low[0], p.x, raster.step_x, raster.dimx);
+    const int yoff = gpu_get_offset_y(raster.mbr.low[1], p.y, raster.step_y, raster.dimy);
+    const int pix_id = gpu_get_id(xoff, yoff, raster.dimx);
+
+    const PartitionStatus st = gpu_show_status(status, offset.status_start, pix_id, bitwidth);
+    if (st == IN) {
+        return true;
+    }
+    if (st == OUT) {
+        return false;
+    }
+
+    bool ret = false;
+    const box pix_box = gpu_get_pixel_box(
+        xoff, yoff,
+        raster.mbr.low[0], raster.mbr.low[1],
+        raster.step_x, raster.step_y
+    );
+
+    const uint32_t sequence_start = (es_offset + offset.offset_start)[pix_id];
+    const uint32_t sequence_end = (es_offset + offset.offset_start)[pix_id + 1];
+    for (uint32_t i = sequence_start; i < sequence_end; i++) {
+        const EdgeSeq edges = (edge_sequences + offset.edge_sequences_start)[i];
+        for (uint32_t k = 0; k < edges.length; k++) {
+            const Point v1 = (vertices + offset.vertices_start)[edges.start + k];
+            const Point v2 = (vertices + offset.vertices_start)[edges.start + k + 1];
+
+            if ((v1.y >= p.y) != (v2.y >= p.y)) {
+                const double int_x = (v2.x - v1.x) * (p.y - v1.y) / (v2.y - v1.y) + v1.x;
+                if (p.x <= int_x && int_x <= pix_box.high[0]) {
+                    ret = !ret;
+                }
+            }
+        }
+    }
+
+    // No crossing nodes lie past the rightmost column.
+    if (xoff + 1 == raster.dimx) return ret;
+    const uint32_t gridline_start = offset.gridline_offset_start;
+    const uint32_t node_start = (gridline_offset + gridline_start)[xoff + 1];
+    const uint32_t node_end = (gridline_offset + gridline_start)[xoff + 2];
+    const int nc = binary_search_count((gridline_nodes + offset.gridline_nodes_start), node_start, node_end, p.y);
+
+    return ret ^ (nc & 1);
+}
+
 // distance related
 
 __device__ __forceinline__ float gpu_degree_per_kilometer_longitude(
@@ -155,28 +248,21 @@ __device__ __forceinline__ float gpu_degree_per_kilometer_longitude(
 
 __device__ __forceinline__ float gpu_point_to_segment_distance(const Point &p, const Point &p1, const Point &p2, float *degree_per_kilometer_latitude, float *degree_per_kilometer_longitude_arr)
 {
-    float A = p.x - p1.x;
-    float B = p.y - p1.y;
-    float C = p2.x - p1.x;
-    float D = p2.y - p1.y;
+    const float lon = gpu_degree_per_kilometer_longitude(p.y, degree_per_kilometer_longitude_arr);
+    float A = (p.x - p1.x) / lon;
+    float B = (p.y - p1.y) / *degree_per_kilometer_latitude;
+    float C = (p2.x - p1.x) / lon;
+    float D = (p2.y - p1.y) / *degree_per_kilometer_latitude;
 
     float dot = A * C + B * D;
     float len_sq = C * C + D * D;
     
-    float epsilon = 1e-10;
-    len_sq = max(len_sq, epsilon);
-    
-    float param = dot / len_sq;
+    float param = len_sq > 0.0f ? dot / len_sq : 0.0f;
     
     param = max(0.0, min(1.0, param));
     
-    float xx = p1.x + param * C;
-    float yy = p1.y + param * D;
-    
-    float dx = p.x - xx;
-    float dy = p.y - yy;
-    dx = dx / gpu_degree_per_kilometer_longitude(p.y, degree_per_kilometer_longitude_arr);
-    dy = dy / *degree_per_kilometer_latitude;
+    float dx = A - param * C;
+    float dy = B - param * D;
 
     return sqrt(dx * dx + dy * dy);
 }
@@ -301,30 +387,4 @@ __device__ inline double gpu_decode_fullness(
     {
         return (double)(fullness - (uint8_t)isLow) / (category_count - 2) * pixelArea;
     }
-}
-
-__device__ inline uint8_t gpu_encode_fullness(
-	double area1, double pixelArea1, double area2, double pixelArea2,
-	uint8_t bitwidth){
-	const int count = status_category_count(bitwidth);
-	double ratio = (area1 + area2) / (pixelArea1 + pixelArea2);
-	// area calculation has precision error
-	if (fabs(ratio - 1.0) < 1e-9)
-	{
-		// full
-		return count - 1;
-	}
-
-	if (fabs(ratio) < 1e-9)
-	{
-		// empty
-		return 0;
-	}
-
-	int idx = static_cast<int>(ceil(ratio * (count - 2)));
-	if (idx >= count)
-		idx = count - 1; 
-
-	assert(idx < 256);
-	return idx;
 }

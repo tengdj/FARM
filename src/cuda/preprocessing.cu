@@ -2,6 +2,93 @@
 #include "../include/farm.h"
 #include "util.h"
 
+namespace {
+
+constexpr size_t MiB = 1024 * 1024;
+
+// Both buffers may exchange roles, so they always have the same capacity.
+bool allocate_scratch(query_context *ctx, size_t bytes)
+{
+    cudaError_t status = cudaMalloc(&ctx->d_BufferInput, bytes);
+    if(status == cudaSuccess){
+        status = cudaMalloc(&ctx->d_BufferOutput, bytes);
+        if(status != cudaSuccess){
+            CUDA_SAFE_CALL(cudaFree(ctx->d_BufferInput));
+            ctx->d_BufferInput = nullptr;
+        }
+    }
+    if(status == cudaErrorMemoryAllocation){
+        cudaGetLastError();
+        return false;
+    }
+    CUDA_SAFE_CALL(status);
+    ctx->scratch_bytes = bytes;
+    log("GPU scratch: 2 x %zu bytes, limit %zu each", bytes, ctx->scratch_limit);
+    return true;
+}
+
+void pack_pairs(query_context *ctx, size_t first, size_t count)
+{
+    // Device polygon IDs concatenate the source and target datasets.
+    const uint32_t base = ctx->target_objects.empty() ? 0 : ctx->source_objects.size();
+    for(size_t i = 0; i < count; ++i){
+        auto pair = ctx->object_pairs[first + i];
+        ctx->h_candidate_pairs[i] = {pair.first, base + pair.second};
+    }
+}
+
+} // namespace
+
+void run_gpu_batches(query_context *ctx, GpuBatch run)
+{
+    size_t first = ctx->index;
+    size_t batch = ctx->gpu_pair_capacity;
+    unsigned successful_batches = 0;
+    while(first < ctx->index_end){
+        const size_t count = std::min(batch, ctx->index_end - first);
+        GpuPair *pairs = ctx->d_candidate_pairs;
+        if(ctx->num_pairs <= ctx->gpu_pair_capacity){
+            pairs += first;
+        }else{
+            pack_pairs(ctx, first, count);
+            CUDA_SAFE_CALL(cudaMemcpy(pairs, ctx->h_candidate_pairs, count * sizeof(GpuPair),
+                                      cudaMemcpyHostToDevice));
+        }
+
+        const char *reason = "device allocation";
+        try {
+            // Each kernel pipeline publishes its result only after the last stage.
+            run(ctx, pairs, first, count);
+            first += count;
+            // A single dense region should not force tiny batches for the rest of the join.
+            if(batch < ctx->gpu_pair_capacity && ++successful_batches == 4){
+                batch = std::min(batch * 2, ctx->gpu_pair_capacity);
+                successful_batches = 0;
+            }
+            continue;
+        }catch(const ScratchOverflow &overflow){
+            reason = overflow.stage;
+            if(count == 1 && ctx->scratch_bytes < ctx->scratch_limit){
+                const size_t bytes = std::min(ctx->scratch_limit, ctx->scratch_bytes * 2);
+                CUDA_SAFE_CALL(cudaFree(ctx->d_BufferInput));
+                CUDA_SAFE_CALL(cudaFree(ctx->d_BufferOutput));
+                if(allocate_scratch(ctx, bytes)) continue;
+                reason = "scratch allocation";
+            }
+        }catch(const std::bad_alloc &){
+            cudaGetLastError();
+        }
+        if(count == 1){
+            fprintf(stderr, "GPU: pair %zu exceeds memory budget at %s (%zu bytes per buffer)\n",
+                    first, reason, ctx->scratch_bytes);
+            exit(EXIT_FAILURE);
+        }
+        batch = count / 2;
+        successful_batches = 0;
+        log("GPU retry: %s at pair %zu, batch %zu -> %zu", reason, first, count, batch);
+    }
+}
+
 void cuda_create_buffer(query_context *gctx)
 {
     constexpr size_t longitude_table_size =
@@ -108,22 +195,48 @@ void cuda_create_buffer(query_context *gctx)
 
     log("Scratchpad & Pairs Allocation:\n");
 
-    alloc_device(&gctx->d_BufferInput, CUDA_SCRATCH_BUFFER_BYTES, "Buffer Input");
-    alloc_device(&gctx->d_BufferOutput, CUDA_SCRATCH_BUFFER_BYTES, "Buffer Output");
-    
-    alloc_device(&gctx->d_bufferinput_size,  1, "input size");
-    alloc_device(&gctx->d_bufferoutput_size, 1, "output size");
-    alloc_device(&gctx->d_result,            1, "result count");
-
-    size_t num_pairs = gctx->num_pairs;
-    if (num_pairs > 0) {
-        alloc_host_pinned(&gctx->h_candidate_pairs, num_pairs, "candidate pairs (Host)");
-        alloc_device(&gctx->d_candidate_pairs, num_pairs, "candidate pairs (Device)");
+    size_t free_bytes, total_bytes;
+    CUDA_SAFE_CALL(cudaMemGetInfo(&free_bytes, &total_bytes));
+    // Bound staging independently of the total join size. Reserve space for
+    // per-pair state, sort keys and library workspaces.
+    const size_t requested = gctx->batch_size ? gctx->batch_size : gctx->num_pairs;
+    gctx->gpu_pair_capacity = std::min({requested, gctx->num_pairs, free_bytes / 128,
+                                        size_t(1000000)});
+    if(!gctx->gpu_pair_capacity){
+        fprintf(stderr, "GPU: no memory for candidate pairs\n");
+        exit(EXIT_FAILURE);
     }
+    alloc_host_pinned(&gctx->h_candidate_pairs, gctx->gpu_pair_capacity, "candidate pairs (Host)");
+    alloc_device(&gctx->d_candidate_pairs, gctx->gpu_pair_capacity, "candidate pairs (Device)");
+
+    if(gctx->query_type == QueryType::intersection && gctx->use_approximation) return;
+    alloc_device(&gctx->d_bufferinput_size, 1, "input size");
+    alloc_device(&gctx->d_bufferoutput_size, 1, "output size");
+    alloc_device(&gctx->d_result, 1, "result count");
+
+    CUDA_SAFE_CALL(cudaMemGetInfo(&free_bytes, &total_bytes));
+    // At most one quarter of remaining memory for the two queues combined.
+    // Keep the original per-buffer ceiling for 32-bit kernel indices.
+    gctx->scratch_limit = std::min(free_bytes / 8, 4096 * MiB) / 256 * 256;
+    const size_t objects = gctx->referred_objects.empty() ? num_polygons : gctx->referred_objects.size();
+    const size_t avg_pixels = num_offset / objects;
+    const size_t bytes_per_pair = std::max(size_t(256), avg_pixels * 32);
+    size_t bytes = std::min(gctx->scratch_limit,
+        std::max(MiB, bytes_per_pair * gctx->gpu_pair_capacity));
+    while(bytes >= 256){
+        if(allocate_scratch(gctx, bytes)) return;
+        bytes = bytes / 2 / 256 * 256;
+        gctx->scratch_limit = bytes;
+    }
+    fprintf(stderr, "GPU: unable to allocate scratch buffers\n");
+    exit(EXIT_FAILURE);
 }
 
 void preprocess_for_gpu(query_context *gctx)
 {
+    NvtxRange stage("FARM.allocate");
+    cuda_create_buffer(gctx);
+    stage.next("FARM.pack");
     constexpr size_t longitude_table_bytes = sizeof(degree_per_kilometer_longitude_arr);
     cudaStream_t stream;
     CUDA_SAFE_CALL(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
@@ -224,6 +337,7 @@ void preprocess_for_gpu(query_context *gctx)
         set_offset_cursor(next_offset_slot++);
     }
 
+    stage.next("FARM.upload");
     CUDA_SAFE_CALL(cudaMemcpyAsync(gctx->d_farm_offset, gctx->h_farm_offset, (gctx->num_polygons + 1) * sizeof(FarmOffset), cudaMemcpyHostToDevice, stream));
     CUDA_SAFE_CALL(cudaMemcpyAsync(gctx->d_info, gctx->h_info, gctx->num_polygons * sizeof(RasterInfo), cudaMemcpyHostToDevice, stream));
     CUDA_SAFE_CALL(cudaMemcpyAsync(gctx->d_status, gctx->h_status, gctx->num_status * sizeof(uint8_t), cudaMemcpyHostToDevice, stream));
@@ -238,24 +352,36 @@ void preprocess_for_gpu(query_context *gctx)
         CUDA_SAFE_CALL(cudaMemcpyAsync(gctx->d_layer_offset, gctx->h_layer_offset, gctx->num_layers * sizeof(uint32_t), cudaMemcpyHostToDevice, stream));
     }
 
-    memcpy(gctx->h_degree_degree_per_kilometer_latitude, &degree_per_kilometer_latitude, sizeof(float));
-    memcpy(gctx->h_degree_per_kilometer_longitude_arr, degree_per_kilometer_longitude_arr,
-        longitude_table_bytes);
+    *gctx->h_degree_degree_per_kilometer_latitude = gctx->geography ? degree_per_kilometer_latitude : 1.0f;
+    if (gctx->geography)
+        memcpy(gctx->h_degree_per_kilometer_longitude_arr, degree_per_kilometer_longitude_arr, longitude_table_bytes);
+    else
+        std::fill_n(gctx->h_degree_per_kilometer_longitude_arr, longitude_table_bytes / sizeof(float), 1.0f);
     CUDA_SAFE_CALL(cudaMemcpyAsync(gctx->d_degree_degree_per_kilometer_latitude, gctx->h_degree_degree_per_kilometer_latitude, sizeof(float), cudaMemcpyHostToDevice, stream));
     CUDA_SAFE_CALL(cudaMemcpyAsync(gctx->d_degree_per_kilometer_longitude_arr,
         gctx->h_degree_per_kilometer_longitude_arr, longitude_table_bytes,
         cudaMemcpyHostToDevice, stream));
 
-    CUDA_SAFE_CALL(cudaMemsetAsync(gctx->d_bufferinput_size, 0, sizeof(uint), stream));
-    CUDA_SAFE_CALL(cudaMemsetAsync(gctx->d_bufferoutput_size, 0, sizeof(uint), stream));
-    CUDA_SAFE_CALL(cudaMemsetAsync(gctx->d_result, 0, sizeof(uint), stream));
-
-    if (gctx->num_pairs > 0 && gctx->h_candidate_pairs != nullptr) {
-        memcpy(gctx->h_candidate_pairs, gctx->object_pairs.data(), gctx->num_pairs * sizeof(std::pair<uint32_t, uint32_t>));
-        CUDA_SAFE_CALL(cudaMemcpyAsync(gctx->d_candidate_pairs, gctx->h_candidate_pairs, gctx->num_pairs * sizeof(std::pair<uint32_t, uint32_t>), cudaMemcpyHostToDevice, stream));
-
+    const bool resident = gctx->gpu_pair_capacity == gctx->num_pairs;
+    if(resident){
+        pack_pairs(gctx, 0, gctx->num_pairs);
+        CUDA_SAFE_CALL(cudaMemcpyAsync(gctx->d_candidate_pairs, gctx->h_candidate_pairs,
+            gctx->num_pairs * sizeof(GpuPair), cudaMemcpyHostToDevice, stream));
     }
 
-    CUDA_SAFE_CALL(cudaStreamSynchronize(stream));    
+    CUDA_SAFE_CALL(cudaStreamSynchronize(stream));
     CUDA_SAFE_CALL(cudaStreamDestroy(stream));
+    if(resident) free_pinned(gctx->h_candidate_pairs);
+    free_pinned(gctx->h_farm_offset);
+    free_pinned(gctx->h_info);
+    free_pinned(gctx->h_status);
+    free_pinned(gctx->h_offset);
+    free_pinned(gctx->h_edge_sequences);
+    free_pinned(gctx->h_vertices);
+    free_pinned(gctx->h_gridline_offset);
+    free_pinned(gctx->h_gridline_nodes);
+    free_pinned(gctx->h_layer_info);
+    free_pinned(gctx->h_layer_offset);
+    free_pinned(gctx->h_degree_degree_per_kilometer_latitude);
+    free_pinned(gctx->h_degree_per_kilometer_longitude_arr);
 }
